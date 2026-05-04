@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 load_dotenv()
 DB_URL = os.getenv("DATABASE_URL")
 
-app = FastAPI(title="Modern Foam Center API")
+app = FastAPI(title="Modern Foam Center ERP API")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"], allow_credentials=True,
@@ -183,9 +183,37 @@ class UserUpdate(BaseModel):
     role:      Optional[str] = None
     is_active: Optional[bool] = None
 
+# -- ERP PHASE 1 & 2 MODELS --
+class ChartOfAccountCreate(BaseModel):
+    account_code: str
+    account_name: str
+    account_type: str 
+    description: Optional[str] = ""
+
+class BankAccountCreate(BaseModel):
+    account_code: str
+    bank_name: str
+    account_number: Optional[str] = ""
+    account_type: Optional[str] = ""
+    opening_balance: int = 0
+
+class VendorCreate(BaseModel):
+    vendor_code: Optional[str] = ""
+    name: str
+    phone: Optional[str] = ""
+    address: Optional[str] = ""
+    opening_balance: int = 0
+
+class VendorTransactionCreate(BaseModel):
+    date: str
+    transaction_type: str # 'bill' or 'payment'
+    amount: int
+    description: Optional[str] = ""
+    bank_account_id: Optional[int] = None 
+
 
 # ─────────────────────────────────────────────────────────────────
-# HELPER FUNCTIONS
+# HELPER FUNCTIONS & DOUBLE-ENTRY ENGINE
 # ─────────────────────────────────────────────────────────────────
 
 def get_user_role(user_id: int) -> str:
@@ -203,6 +231,36 @@ def is_manager_or_admin(user_id: Optional[int]) -> bool:
     if not user_id: return False
     role = get_user_role(user_id)
     return role in ["admin", "manager"]
+
+def get_default_account(cur, code, name, acct_type):
+    """Finds a GL account by code, or creates it if it doesn't exist yet."""
+    cur.execute("SELECT id FROM chart_of_accounts WHERE account_code = %s", (code,))
+    res = cur.fetchone()
+    if res: return res['id']
+    cur.execute("""
+        INSERT INTO chart_of_accounts (account_code, account_name, account_type)
+        VALUES (%s, %s, %s) RETURNING id;
+    """, (code, name, acct_type))
+    return cur.fetchone()['id']
+
+def post_journal_entry(cur, date, desc, ref_type, ref_id, lines, user_id=1):
+    """Posts a perfectly balanced double-entry journal record."""
+    entry_no = f"JE-{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    tot_dr = sum(l.get('debit', 0) for l in lines)
+    tot_cr = sum(l.get('credit', 0) for l in lines)
+    
+    cur.execute("""
+        INSERT INTO journal_entries (entry_no, date, description, reference_type, reference_id, total_debit, total_credit, created_by)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id;
+    """, (entry_no, date, desc, ref_type, ref_id, tot_dr, tot_cr, user_id))
+    je_id = cur.fetchone()['id']
+    
+    for l in lines:
+        cur.execute("""
+            INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount, customer_id, vendor_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s);
+        """, (je_id, l['account_id'], desc, l.get('debit', 0), l.get('credit', 0), l.get('customer_id'), l.get('vendor_id')))
+    return je_id
 
 
 # ─────────────────────────────────────────────────────────────────
@@ -302,7 +360,7 @@ def delete_user(user_id: int):
 
 
 # ─────────────────────────────────────────────────────────────────
-# CUSTOMERS
+# CUSTOMERS (WIRED)
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/customers")
@@ -420,8 +478,6 @@ def delete_customer(customer_id: int, user_id: Optional[int] = None):
 def get_customer_ledger(customer_id: int):
     conn = get_db(); cur = conn.cursor()
     try:
-        # FIXED: Removed the messy UNION. We will now ensure ALL transactions 
-        # (including vouchers) post directly to customer_transactions.
         cur.execute("""
             SELECT id, date, description, type as entry_type, amount,
                    CASE WHEN type = 'payment' THEN -amount
@@ -440,35 +496,6 @@ def get_customer_ledger(customer_id: int):
     finally:
         cur.close(); conn.close()
 
-@app.post("/api/payment-vouchers")
-def create_payment_voucher(voucher: PaymentVoucherCreate):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        voucher_no = generate_voucher_no()
-        cur.execute("""
-            INSERT INTO payment_vouchers
-                (voucher_no, date, customer_id, customer_name, amount, payment_method, reference_no, description, created_by)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id;
-        """, (voucher_no, voucher.date, voucher.customer_id, voucher.customer_name,
-              voucher.amount, voucher.payment_method, voucher.reference_no,
-              voucher.description, voucher.created_by))
-        new_id = cur.fetchone()["id"]
-        
-        # FIXED: Automatically link the voucher to the Customer Ledger!
-        if voucher.customer_id:
-            cur.execute("""
-                INSERT INTO customer_transactions (customer_id, date, description, type, amount)
-                VALUES (%s, %s, %s, 'payment', %s);
-            """, (voucher.customer_id, voucher.date, f"Voucher {voucher_no} - {voucher.description}", voucher.amount))
-
-        conn.commit()
-        return {"message": "Payment voucher created", "id": new_id, "voucher_no": voucher_no}
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
 @app.post("/api/customers/{customer_id}/payment")
 def record_customer_payment(customer_id: int, payment: CustomerPaymentCreate):
     conn = get_db(); cur = conn.cursor()
@@ -478,6 +505,17 @@ def record_customer_payment(customer_id: int, payment: CustomerPaymentCreate):
             VALUES (%s, %s, %s, 'payment', %s) RETURNING id;
         """, (customer_id, payment.date, payment.notes or "Payment received", payment.amount))
         new_id = cur.fetchone()["id"]
+
+        # --- ERP AUTO-JOURNAL FOR CUSTOMER PAYMENT ---
+        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+        ar_acct   = get_default_account(cur, '1200', 'Accounts Receivable', 'Asset')
+        lines = [
+            {'account_id': cash_acct, 'debit': payment.amount},
+            {'account_id': ar_acct, 'credit': payment.amount, 'customer_id': customer_id}
+        ]
+        post_journal_entry(cur, payment.date, f"Customer Payment - {payment.notes}", "CustomerPayment", new_id, lines)
+        # ---------------------------------------------
+
         conn.commit()
         return {"message": "Payment recorded", "id": new_id}
     except Exception as e:
@@ -488,7 +526,7 @@ def record_customer_payment(customer_id: int, payment: CustomerPaymentCreate):
 
 
 # ─────────────────────────────────────────────────────────────────
-# PAYMENT VOUCHERS
+# PAYMENT VOUCHERS (WIRED)
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/payment-vouchers")
@@ -521,6 +559,23 @@ def create_payment_voucher(voucher: PaymentVoucherCreate):
               voucher.amount, voucher.payment_method, voucher.reference_no,
               voucher.description, voucher.created_by))
         new_id = cur.fetchone()["id"]
+        
+        if voucher.customer_id:
+            cur.execute("""
+                INSERT INTO customer_transactions (customer_id, date, description, type, amount)
+                VALUES (%s, %s, %s, 'payment', %s);
+            """, (voucher.customer_id, voucher.date, f"Voucher {voucher_no} - {voucher.description}", voucher.amount))
+
+        # --- ERP AUTO-JOURNAL FOR VOUCHERS ---
+        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+        ar_acct   = get_default_account(cur, '1200', 'Accounts Receivable', 'Asset')
+        lines = [
+            {'account_id': cash_acct, 'debit': voucher.amount},
+            {'account_id': ar_acct, 'credit': voucher.amount, 'customer_id': voucher.customer_id}
+        ]
+        post_journal_entry(cur, voucher.date, f"Payment Voucher #{voucher_no}", "PaymentVoucher", new_id, lines)
+        # -------------------------------------
+
         conn.commit()
         return {"message": "Payment voucher created", "id": new_id, "voucher_no": voucher_no}
     except Exception as e:
@@ -531,7 +586,7 @@ def create_payment_voucher(voucher: PaymentVoucherCreate):
 
 
 # ─────────────────────────────────────────────────────────────────
-# DASHBOARD - FIXED (Calculates Net Revenue Correctly)
+# DASHBOARD
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/dashboard")
@@ -540,61 +595,48 @@ def get_dashboard():
     try:
         today = datetime.now().strftime("%Y-%m-%d")
         
-        # 1. Get GROSS Today Sales (Ignore Returns)
         cur.execute("""
             SELECT COALESCE(SUM(ABS(final_total) - COALESCE(carriage_charge, 0)), 0) AS today_sales
             FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return')
-            AND date LIKE %s;
+            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
         """, (f"{today}%",))
         gross_today_sales = cur.fetchone()["today_sales"] or 0
 
-        # 2. Get Today's Carriage
         cur.execute("""
             SELECT COALESCE(SUM(carriage_charge), 0) AS today_carriage
             FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return')
-            AND date LIKE %s;
+            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
         """, (f"{today}%",))
         today_carriage = cur.fetchone()["today_carriage"] or 0
 
-        # 3. Get Today's Returns (Identified properly)
         cur.execute("""
             SELECT COALESCE(SUM(ABS(final_total)), 0) AS today_returns
             FROM sales 
-            WHERE (status = 'Return' OR payment_type = 'Return')
-            AND date LIKE %s;
+            WHERE (status = 'Return' OR payment_type = 'Return') AND date LIKE %s;
         """, (f"{today}%",))
         today_returns = cur.fetchone()["today_returns"] or 0
 
-        # 4. Get GROSS Month Sales
         cur.execute("""
             SELECT COALESCE(SUM(ABS(final_total) - COALESCE(carriage_charge, 0)), 0) AS month_sales
             FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return')
-            AND date LIKE %s;
+            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
         """, (f"{datetime.now().strftime('%Y-%m')}%",))
         gross_month_sales = cur.fetchone()["month_sales"] or 0
 
-        # 5. Get Month's Carriage
         cur.execute("""
             SELECT COALESCE(SUM(carriage_charge), 0) AS month_carriage
             FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return')
-            AND date LIKE %s;
+            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
         """, (f"{datetime.now().strftime('%Y-%m')}%",))
         month_carriage = cur.fetchone()["month_carriage"] or 0
 
-        # 6. Get Month's Returns
         cur.execute("""
             SELECT COALESCE(SUM(ABS(final_total)), 0) AS month_returns
             FROM sales 
-            WHERE (status = 'Return' OR payment_type = 'Return')
-            AND date LIKE %s;
+            WHERE (status = 'Return' OR payment_type = 'Return') AND date LIKE %s;
         """, (f"{datetime.now().strftime('%Y-%m')}%",))
         month_returns = cur.fetchone()["month_returns"] or 0
 
-        # Calculate NET SALES!
         net_today_sales = gross_today_sales - today_returns
         net_month_sales = gross_month_sales - month_returns
 
@@ -604,28 +646,20 @@ def get_dashboard():
         cur.execute("SELECT COUNT(*) AS total FROM inventory WHERE quantity > 0;")
         total_products = cur.fetchone()["total"]
 
-        cur.execute("""
-            SELECT COALESCE(SUM(amount),0) AS total FROM expenses
-            WHERE date LIKE %s;
-        """, (f"{datetime.now().strftime('%Y-%m')}%",))
+        cur.execute("SELECT COALESCE(SUM(amount),0) AS total FROM expenses WHERE date LIKE %s;", (f"{datetime.now().strftime('%Y-%m')}%",))
         month_expenses = cur.fetchone()["total"]
 
-        cur.execute("""
-            SELECT COUNT(*) AS pending FROM purchase_orders WHERE status IN ('Pending', 'Partial');
-        """)
+        cur.execute("SELECT COUNT(*) AS pending FROM purchase_orders WHERE status IN ('Pending', 'Partial');")
         pending_pos = cur.fetchone()["pending"]
 
-        cur.execute("""
-            SELECT COUNT(*) AS pending_returns FROM pending_returns WHERE status = 'pending';
-        """)
+        cur.execute("SELECT COUNT(*) AS pending_returns FROM pending_returns WHERE status = 'pending';")
         pending_returns = cur.fetchone()["pending_returns"] or 0
 
         cur.execute("""
             SELECT COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
                                      WHEN t.type IN ('payment', 'return') THEN -t.amount
                                      ELSE 0 END), 0) as total
-            FROM customers c
-            LEFT JOIN customer_transactions t ON c.id = t.customer_id
+            FROM customers c LEFT JOIN customer_transactions t ON c.id = t.customer_id
         """)
         total_receivable = cur.fetchone()["total"] or 0
 
@@ -764,7 +798,7 @@ def bulk_price_update(payload: BulkPriceUpdate):
 
 
 # ─────────────────────────────────────────────────────────────────
-# CHECKOUT
+# CHECKOUT (WIRED TO DOUBLE-ENTRY ENGINE)
 # ─────────────────────────────────────────────────────────────────
 
 @app.post("/api/checkout")
@@ -798,6 +832,21 @@ def process_checkout(payload: CheckoutPayload):
             """, (sale_id, item.product_id, item.product_desc, item.qty, item.unit_price, item.cost_price, item.subtotal))
             cur.execute("UPDATE inventory SET quantity = quantity - %s WHERE id = %s;", (item.qty, item.product_id))
 
+        # --- ERP AUTO-JOURNAL FOR SALES ---
+        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+        ar_acct   = get_default_account(cur, '1200', 'Accounts Receivable', 'Asset')
+        rev_acct  = get_default_account(cur, '4000', 'Sales Revenue', 'Revenue')
+        
+        lines = []
+        if payment_type == 'Credit':
+            lines.append({'account_id': ar_acct, 'debit': final_total, 'credit': 0, 'customer_id': payload.customer_id})
+        else:
+            lines.append({'account_id': cash_acct, 'debit': final_total, 'credit': 0})
+            
+        lines.append({'account_id': rev_acct, 'debit': 0, 'credit': final_total})
+        post_journal_entry(cur, now_str()[:10], f"POS Sale #{sale_id}", "Sale", sale_id, lines)
+        # ---------------------------------------
+
         conn.commit()
         return {"message": "Success", "sale_id": sale_id, "total_amount": total_amount,
                 "discount_amount": discount_amount, "carriage_charge": payload.carriage_charge, "final_total": final_total}
@@ -809,15 +858,13 @@ def process_checkout(payload: CheckoutPayload):
 
 
 # ─────────────────────────────────────────────────────────────────
-# SALES - FIXED (Passes returns as absolute values safely)
+# SALES
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/sales")
 def get_sales(from_date: str = None, to_date: str = None, customer_id: int = None):
     conn = get_db(); cur = conn.cursor()
     try:
-        # ABS() used to ensure old negative returns are passed cleanly to the frontend for subtraction
-        # We also map older 'payment_type = Return' to 'status = Return'
         query = """
             SELECT s.id, s.customer_phone, s.customer_id, ABS(s.total_amount) as total_amount,
                    s.discount_amount, s.carriage_charge, ABS(s.final_total) as final_total,
@@ -889,7 +936,6 @@ def get_sale(sale_id: int):
 
 @app.post("/api/sales/return")
 def request_return(payload: SaleReturnPayload):
-    """Cashier initiates return - goes to pending approval"""
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute("SELECT id, customer_id FROM sales WHERE id = %s;", (payload.original_sale_id,))
@@ -923,7 +969,6 @@ def request_return(payload: SaleReturnPayload):
     finally:
         cur.close(); conn.close()
 
-
 @app.get("/api/pending-returns")
 def get_pending_returns():
     conn = get_db(); cur = conn.cursor()
@@ -942,10 +987,8 @@ def get_pending_returns():
     finally:
         cur.close(); conn.close()
 
-
 @app.post("/api/pending-returns/{return_id}/approve")
 async def approve_return(return_id: int, request: Request):
-    """Manager/Admin approves return - restocks inventory and posts to ledger"""
     try:
         body = await request.json()
         approved_by = body.get('approved_by')
@@ -977,10 +1020,8 @@ async def approve_return(return_id: int, request: Request):
                 INSERT INTO customer_transactions (customer_id, date, description, type, amount)
                 VALUES (%s, %s, %s, 'return', %s);
             """, (sale["customer_id"], now_str(), f"Return for sale #{pending['original_sale_id']} (Approved)", abs(pending["refund_total"])))
-
-        # Changed to insert positive values with status 'Return' for clean tracking
-        positive_total = abs(pending["refund_total"])
         
+        positive_total = abs(pending["refund_total"])
         cur.execute("""
             INSERT INTO sales (customer_phone, total_amount, discount_amount, carriage_charge, final_total, status, payment_type, date)
             VALUES ('', %s, 0, 0, %s, 'Return', 'Return', %s) RETURNING id;
@@ -993,7 +1034,6 @@ async def approve_return(return_id: int, request: Request):
         """, (pending["original_sale_id"], return_sale_id, approved_by))
 
         for item in return_items:
-            # Save items positively so frontend calculations are seamless
             cur.execute("""
                 INSERT INTO sales_items (sale_id, product_id, product_desc, qty, unit_price, cost_price, subtotal)
                 VALUES (%s,%s,%s,%s,%s,%s,%s);
@@ -1012,10 +1052,8 @@ async def approve_return(return_id: int, request: Request):
     finally:
         cur.close(); conn.close()
 
-
 @app.post("/api/pending-returns/{return_id}/reject")
 async def reject_return(return_id: int, request: Request):
-    """Manager/Admin rejects return"""
     try:
         body = await request.json()
         approved_by = body.get('approved_by')
@@ -1044,7 +1082,7 @@ async def reject_return(return_id: int, request: Request):
 
 
 # ─────────────────────────────────────────────────────────────────
-# PURCHASE ORDERS
+# PURCHASE ORDERS (WIRED)
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/purchase-orders")
@@ -1144,22 +1182,42 @@ def delete_purchase_order(po_id: int):
 def receive_stock(payload: ReceiveStockPayload):
     conn = get_db(); cur = conn.cursor()
     try:
+        total_received_value = 0
+        
         for item in payload.items:
             cur.execute("SELECT quantity, cost_price FROM inventory WHERE id = %s FOR UPDATE;", (item.item_id,))
             inv = cur.fetchone()
             if not inv: continue
+            
             old_qty, old_cost = inv['quantity'], inv['cost_price']
             cur.execute("SELECT cost_price FROM po_items WHERE id = %s;", (item.po_item_id,))
             po_item = cur.fetchone()
+            
             new_cost = po_item['cost_price'] if po_item else old_cost
+            total_received_value += (item.qty_received * new_cost)
+            
             total_qty = old_qty + item.qty_received
             new_avg_cost = ((max(0, old_qty) * old_cost) + (item.qty_received * new_cost)) / (max(0, old_qty) + item.qty_received) if total_qty > 0 else new_cost
+            
             cur.execute("UPDATE inventory SET quantity = quantity + %s, cost_price = %s WHERE id = %s;", (item.qty_received, round(new_avg_cost), item.item_id))
             cur.execute("UPDATE po_items SET qty_received = qty_received + %s WHERE id = %s;", (item.qty_received, item.po_item_id))
+            
         cur.execute("SELECT SUM(qty_ordered) as ordered, SUM(qty_received) as received FROM po_items WHERE po_id = %s;", (payload.po_id,))
         totals = cur.fetchone()
         status = "Completed" if totals["received"] >= totals["ordered"] else "Partial"
         cur.execute("UPDATE purchase_orders SET status=%s WHERE id=%s;", (status, payload.po_id))
+        
+        # --- ERP AUTO-JOURNAL FOR INVENTORY RECEIVED ---
+        if total_received_value > 0:
+            inv_acct = get_default_account(cur, '1100', 'Inventory Asset', 'Asset')
+            ap_acct  = get_default_account(cur, '2000', 'Accounts Payable', 'Liability')
+            lines = [
+                {'account_id': inv_acct, 'debit': total_received_value},
+                {'account_id': ap_acct, 'credit': total_received_value}
+            ]
+            post_journal_entry(cur, now_str()[:10], f"PO #{payload.po_id} Stock Received", "POReceipt", payload.po_id, lines)
+        # -----------------------------------------------
+
         conn.commit()
         return {"message": "Stock received and cost averaged.", "po_status": status}
     except Exception as e:
@@ -1170,7 +1228,7 @@ def receive_stock(payload: ReceiveStockPayload):
 
 
 # ─────────────────────────────────────────────────────────────────
-# SUPPLIER PAYMENTS
+# SUPPLIER PAYMENTS (WIRED)
 # ─────────────────────────────────────────────────────────────────
 
 @app.post("/api/supplier-payments")
@@ -1189,10 +1247,12 @@ def record_supplier_payment(payment: SupplierPaymentCreate):
         payable = cur.fetchone()["payable_amount"]
         remaining = payable - po["paid_amount"]
         if payment.amount > remaining: raise HTTPException(status_code=400, detail=f"Payment exceeds remaining payable amount of {remaining}")
+        
         cur.execute("""
             INSERT INTO supplier_payments (po_id, date, amount, method, notes) VALUES (%s, %s, %s, %s, %s) RETURNING id
         """, (payment.po_id, payment.date, payment.amount, payment.method, payment.notes))
         payment_id = cur.fetchone()["id"]
+        
         cur.execute("UPDATE purchase_orders SET paid_amount = COALESCE(paid_amount, 0) + %s WHERE id = %s", (payment.amount, payment.po_id))
         cur.execute("""
             SELECT COALESCE(SUM(qty_received * cost_price), 0) as payable, COALESCE(paid_amount, 0) as paid
@@ -1201,6 +1261,17 @@ def record_supplier_payment(payment: SupplierPaymentCreate):
         updated = cur.fetchone()
         if updated and updated["paid"] >= updated["payable"]:
             cur.execute("UPDATE purchase_orders SET status = 'Paid' WHERE id = %s", (payment.po_id,))
+
+        # --- ERP AUTO-JOURNAL FOR PO PAYMENT ---
+        ap_acct   = get_default_account(cur, '2000', 'Accounts Payable', 'Liability')
+        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+        lines = [
+            {'account_id': ap_acct, 'debit': payment.amount},
+            {'account_id': cash_acct, 'credit': payment.amount}
+        ]
+        post_journal_entry(cur, payment.date, f"PO #{payment.po_id} Supplier Payment", "POPayment", payment_id, lines)
+        # ---------------------------------------
+
         conn.commit()
         return {"message": "Payment recorded", "payment_id": payment_id}
     except HTTPException: raise
@@ -1212,7 +1283,7 @@ def record_supplier_payment(payment: SupplierPaymentCreate):
 
 
 # ─────────────────────────────────────────────────────────────────
-# EXPENSES
+# EXPENSES (WIRED)
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/expenses")
@@ -1235,6 +1306,17 @@ def add_expense(e: ExpenseCreate):
     try:
         cur.execute("INSERT INTO expenses (date, description, amount) VALUES (%s,%s,%s) RETURNING id;", (e.date, e.description, e.amount))
         new_id = cur.fetchone()["id"]
+        
+        # --- ERP AUTO-JOURNAL FOR EXPENSES ---
+        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+        exp_acct  = get_default_account(cur, '5000', 'General Expenses', 'Expense')
+        lines = [
+            {'account_id': exp_acct, 'debit': e.amount},
+            {'account_id': cash_acct, 'credit': e.amount}
+        ]
+        post_journal_entry(cur, e.date, f"Expense: {e.description}", "Expense", new_id, lines)
+        # -------------------------------------
+
         conn.commit()
         return {"message": "Expense added.", "id": new_id}
     except Exception as e:
@@ -1255,6 +1337,8 @@ def delete_expense(expense_id: int):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+
+
 # ─────────────────────────────────────────────────────────────────
 # DAY CLOSE / SHIFT REPORT
 # ─────────────────────────────────────────────────────────────────
@@ -1263,35 +1347,27 @@ def delete_expense(expense_id: int):
 def get_shift_report(date: str = None):
     conn = get_db(); cur = conn.cursor()
     try:
-        # Default to today if no date is provided
         target_date = date if date else datetime.now().strftime("%Y-%m-%d")
         like_date = f"{target_date}%"
         
-        # 1. Cash Sales
         cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date LIKE %s AND status = 'Completed' AND payment_type = 'Cash'", (like_date,))
         cash_sales = cur.fetchone()['val']
         
-        # 2. Bank/Card Sales
         cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date LIKE %s AND status = 'Completed' AND payment_type = 'Bank'", (like_date,))
         bank_sales = cur.fetchone()['val']
 
-        # 3. Credit Sales (Added to ledger, no cash received)
         cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date LIKE %s AND status = 'Completed' AND payment_type = 'Credit'", (like_date,))
         credit_sales = cur.fetchone()['val']
         
-        # 4. Cash Returns (Money handed back to customers)
         cur.execute("SELECT COALESCE(SUM(ABS(final_total)), 0) as val FROM sales WHERE date LIKE %s AND (status = 'Return' OR payment_type = 'Return')", (like_date,))
         cash_returns = cur.fetchone()['val']
         
-        # 5. Shop Expenses (Money taken out of the till)
         cur.execute("SELECT COALESCE(SUM(amount), 0) as val FROM expenses WHERE date LIKE %s", (like_date,))
         expenses = cur.fetchone()['val']
 
-        # 6. Payment Vouchers (Cash received today from previous credit sales)
         cur.execute("SELECT COALESCE(SUM(amount), 0) as val FROM payment_vouchers WHERE date LIKE %s AND payment_method = 'Cash'", (like_date,))
         cash_vouchers = cur.fetchone()['val']
         
-        # The ultimate formula for the physical cash drawer:
         expected_cash = cash_sales + cash_vouchers - cash_returns - expenses
         
         return {
@@ -1308,29 +1384,16 @@ def get_shift_report(date: str = None):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
-        # ─────────────────────────────────────────────────────────────────
-# PHASE 2: VENDORS & ACCOUNTS PAYABLE
+
+
 # ─────────────────────────────────────────────────────────────────
-
-class VendorCreate(BaseModel):
-    vendor_code: Optional[str] = ""
-    name: str
-    phone: Optional[str] = ""
-    address: Optional[str] = ""
-    opening_balance: int = 0
-
-class VendorTransactionCreate(BaseModel):
-    date: str
-    transaction_type: str # 'bill' (you owe them) or 'payment' (you paid them)
-    amount: int
-    description: Optional[str] = ""
-    bank_account_id: Optional[int] = None # Used to deduct money from Bank
+# VENDORS & ACCOUNTS PAYABLE (WIRED)
+# ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/vendors")
 def get_vendors():
     conn = get_db(); cur = conn.cursor()
     try:
-        # Calculate exactly how much we owe the vendor (Bills - Payments + Opening Balance)
         cur.execute("""
             SELECT v.*,
                    COALESCE(SUM(CASE WHEN t.transaction_type = 'bill' THEN t.amount
@@ -1389,27 +1452,133 @@ def get_vendor_ledger(vendor_id: int):
 def add_vendor_transaction(vendor_id: int, t: VendorTransactionCreate):
     conn = get_db(); cur = conn.cursor()
     try:
-        # 1. Record the transaction in the Vendor's Ledger
         cur.execute("""
             INSERT INTO vendor_transactions (vendor_id, date, transaction_type, description, amount)
             VALUES (%s, %s, %s, %s, %s) RETURNING id;
         """, (vendor_id, t.date, t.transaction_type, t.description, t.amount))
+        new_id = cur.fetchone()["id"]
         
-        # 2. ERP MAGIC: If it is a payment AND a bank account was selected, deduct the money from the bank!
         if t.transaction_type == 'payment' and t.bank_account_id:
             cur.execute("""
                 INSERT INTO bank_transactions (bank_account_id, date, transaction_type, description, amount)
                 VALUES (%s, %s, 'withdrawal', %s, %s);
             """, (t.bank_account_id, t.date, f"Payment to Vendor #{vendor_id} - {t.description}", t.amount))
+            cur.execute("UPDATE bank_accounts SET current_balance = current_balance - %s WHERE id = %s;", (t.amount, t.bank_account_id))
+
+        # --- ERP AUTO-JOURNAL FOR VENDOR LEDGER ---
+        ap_acct = get_default_account(cur, '2000', 'Accounts Payable', 'Liability')
+        
+        if t.transaction_type == 'payment':
+            if t.bank_account_id:
+                cur.execute("SELECT account_code, bank_name FROM bank_accounts WHERE id = %s", (t.bank_account_id,))
+                bank = cur.fetchone()
+                cr_acct = get_default_account(cur, bank['account_code'], bank['bank_name'], 'Asset')
+            else:
+                cr_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+                
+            lines = [
+                {'account_id': ap_acct, 'debit': t.amount, 'vendor_id': vendor_id},
+                {'account_id': cr_acct, 'credit': t.amount}
+            ]
+            post_journal_entry(cur, t.date, f"Vendor Payment: {t.description}", "VendorPayment", new_id, lines)
             
-            cur.execute("""
-                UPDATE bank_accounts SET current_balance = current_balance - %s WHERE id = %s;
-            """, (t.amount, t.bank_account_id))
+        elif t.transaction_type == 'bill':
+            inv_acct = get_default_account(cur, '1100', 'Inventory Asset', 'Asset')
+            lines = [
+                {'account_id': inv_acct, 'debit': t.amount},
+                {'account_id': ap_acct, 'credit': t.amount, 'vendor_id': vendor_id}
+            ]
+            post_journal_entry(cur, t.date, f"Vendor Bill: {t.description}", "VendorBill", new_id, lines)
+        # ------------------------------------------
 
         conn.commit()
         return {"message": "Transaction recorded successfully"}
     except Exception as e:
         conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# CHART OF ACCOUNTS, BANKS, AND JOURNALS
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/accounting/coa")
+def get_chart_of_accounts():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM chart_of_accounts ORDER BY account_type, account_code;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/accounting/coa")
+def create_account(acc: ChartOfAccountCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO chart_of_accounts (account_code, account_name, account_type, description)
+            VALUES (%s, %s, %s, %s) RETURNING id;
+        """, (acc.account_code, acc.account_name, acc.account_type, acc.description))
+        conn.commit()
+        return {"message": "Account created"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/accounting/banks")
+def get_banks():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM bank_accounts ORDER BY bank_name;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/accounting/banks")
+def create_bank(bank: BankAccountCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO chart_of_accounts (account_code, account_name, account_type, description)
+            VALUES (%s, %s, 'Asset', 'Bank Account') RETURNING id;
+        """, (bank.account_code, bank.bank_name))
+        
+        cur.execute("""
+            INSERT INTO bank_accounts (account_code, bank_name, account_number, account_type, opening_balance, current_balance)
+            VALUES (%s, %s, %s, %s, %s, %s) RETURNING id;
+        """, (bank.account_code, bank.bank_name, bank.account_number, bank.account_type, bank.opening_balance, bank.opening_balance))
+        conn.commit()
+        return {"message": "Bank created"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/accounting/journals")
+def get_journals():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM journal_entries ORDER BY id DESC LIMIT 100;")
+        jes = cur.fetchall()
+        for je in jes:
+            cur.execute("""
+                SELECT jl.*, c.account_code, c.account_name 
+                FROM journal_entry_lines jl
+                JOIN chart_of_accounts c ON jl.account_id = c.id
+                WHERE jl.journal_entry_id = %s
+            """, (je['id'],))
+            je['lines'] = cur.fetchall()
+        return {"data": jes}
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
