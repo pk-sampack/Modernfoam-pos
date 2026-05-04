@@ -1,4 +1,5 @@
 // lib/screens/accounting.dart
+import 'trial_balance.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
@@ -20,7 +21,7 @@ class AccountingHubScreen extends StatelessWidget {
       _tile(context, Icons.storefront, 'Vendor Ledger (AP)', Colors.red, const VendorsScreen()),
       _tile(context, Icons.import_contacts, 'Journal Entries', Colors.deepPurple, const JournalEntriesScreen()),
       _lockedTile(Icons.import_contacts, 'Journal Entries'),
-      _lockedTile(Icons.receipt_long, 'Trial Balance'),
+      _tile(context, Icons.receipt_long, 'Trial Balance', Colors.blueGrey, const TrialBalanceScreen()),
     ]),
   );
 
