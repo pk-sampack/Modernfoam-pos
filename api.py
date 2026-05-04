@@ -1582,3 +1582,26 @@ def get_journals():
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+        # ─────────────────────────────────────────────────────────────────
+# TRIAL BALANCE
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/accounting/trial-balance")
+def get_trial_balance():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT c.account_code, c.account_name, c.account_type,
+                   COALESCE(SUM(jl.debit_amount), 0) as total_debit,
+                   COALESCE(SUM(jl.credit_amount), 0) as total_credit
+            FROM chart_of_accounts c
+            JOIN journal_entry_lines jl ON c.id = jl.account_id
+            GROUP BY c.id, c.account_code, c.account_name, c.account_type
+            HAVING COALESCE(SUM(jl.debit_amount), 0) > 0 OR COALESCE(SUM(jl.credit_amount), 0) > 0
+            ORDER BY c.account_code;
+        """)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()

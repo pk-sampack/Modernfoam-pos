@@ -4,6 +4,7 @@ import 'package:http/http.dart' as http;
 import 'dart:convert';
 import '../../utils.dart';
 import 'vendors.dart';
+import 'journal.dart';
 
 class AccountingHubScreen extends StatelessWidget {
   const AccountingHubScreen({super.key});
@@ -17,6 +18,7 @@ class AccountingHubScreen extends StatelessWidget {
       const SizedBox(height: 20),
       const Text('Coming in Phase 2 & 3:', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey)),
       _tile(context, Icons.storefront, 'Vendor Ledger (AP)', Colors.red, const VendorsScreen()),
+      _tile(context, Icons.import_contacts, 'Journal Entries', Colors.deepPurple, const JournalEntriesScreen()),
       _lockedTile(Icons.import_contacts, 'Journal Entries'),
       _lockedTile(Icons.receipt_long, 'Trial Balance'),
     ]),
