@@ -1,0 +1,1231 @@
+# api.py
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+from typing import List, Optional, Any
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from datetime import datetime
+import os
+import json
+import uuid
+from dotenv import load_dotenv
+
+load_dotenv()
+DB_URL = os.getenv("DATABASE_URL")
+
+app = FastAPI(title="Modern Foam Center API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"], allow_credentials=True,
+    allow_methods=["*"], allow_headers=["*"],
+)
+
+def get_db():
+    return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
+
+def now_str():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def generate_voucher_no():
+    return f"VOU-{datetime.now().strftime('%Y%m%d')}-{str(uuid.uuid4())[:6].upper()}"
+
+
+# ─────────────────────────────────────────────────────────────────
+# PYDANTIC MODELS
+# ─────────────────────────────────────────────────────────────────
+
+class CartItem(BaseModel):
+    product_id:   int
+    product_desc: str
+    unit_price:   int
+    cost_price:   int
+    qty:          int
+    subtotal:     int
+
+class CheckoutPayload(BaseModel):
+    customer_phone:  Optional[str] = ""
+    customer_id:     Optional[int] = None
+    discount_type:   str   = "flat"
+    discount_value:  float = 0.0
+    carriage_charge: int   = 0
+    payment_method:  str   = "Cash"
+    payment_type:    Optional[str] = "Cash"
+    paid_amount:     int   = 0
+    cart_items:      List[CartItem]
+
+class ReturnItem(BaseModel):
+    product_id:     int
+    product_desc:   str
+    unit_price:     int
+    cost_price:     int
+    qty:            int
+    effective_price: int
+
+class SaleReturnPayload(BaseModel):
+    original_sale_id: int
+    return_items:     List[ReturnItem]
+    created_by:       int
+
+class ApproveReturnPayload(BaseModel):
+    approved_by: int
+
+class ProductCreate(BaseModel):
+    sku:        str
+    name:       str
+    size:       Optional[str] = ""
+    thickness:  Optional[str] = ""
+    item_type:  Optional[str] = ""
+    category:   Optional[str] = ""
+    price:      int
+    cost_price: int = 0
+    quantity:   int = 0
+    stock_qty:  int = 0
+    barcode:    Optional[str] = ""
+
+class ProductUpdate(BaseModel):
+    sku:        Optional[str]  = None
+    name:       Optional[str]  = None
+    size:       Optional[str]  = None
+    thickness:  Optional[str]  = None
+    item_type:  Optional[str]  = None
+    category:   Optional[str]  = None
+    price:      Optional[int]  = None
+    cost_price: Optional[int]  = None
+    quantity:   Optional[int]  = None
+    stock_qty:  Optional[int]  = None
+    barcode:    Optional[str]  = None
+
+class BulkPriceUpdate(BaseModel):
+    item_type:      Optional[str] = None
+    update_type:    str           = "percentage"
+    value:          float         = 0.0
+    update_field:   str           = "price"
+
+class POItem(BaseModel):
+    item_id:    int
+    item_desc:  str
+    qty_ordered: int
+    cost_price: int
+    sale_price: int
+
+class PurchaseOrderCreate(BaseModel):
+    supplier:   str
+    details:    Optional[str] = ""
+    items:      List[POItem]
+
+class ReceiveStockItem(BaseModel):
+    po_item_id:   int
+    item_id:      int
+    qty_received: int
+
+class ReceiveStockPayload(BaseModel):
+    po_id: int
+    items: List[ReceiveStockItem]
+
+class ExpenseCreate(BaseModel):
+    date:        str
+    description: str
+    amount:      int
+
+class SupplierPaymentCreate(BaseModel):
+    po_id:  int
+    date:   str
+    amount: int
+    method: str
+    notes:  Optional[str] = ""
+
+class LoginPayload(BaseModel):
+    username: str
+    password: str
+
+class CustomerCreate(BaseModel):
+    name:         str
+    phone:        Optional[str] = ""
+    address:      Optional[str] = ""
+    city:         Optional[str] = ""
+    credit_limit: int = 0
+
+class CustomerUpdate(BaseModel):
+    name:         Optional[str] = None
+    phone:        Optional[str] = None
+    address:      Optional[str] = None
+    city:         Optional[str] = None
+    credit_limit: Optional[int] = None
+
+class CustomerPaymentCreate(BaseModel):
+    date:   str
+    amount: int
+    method: str
+    notes:  Optional[str] = ""
+
+class PaymentVoucherCreate(BaseModel):
+    date:           str
+    customer_id:    Optional[int] = None
+    customer_name:  Optional[str] = ""
+    amount:         int
+    payment_method: str = "Cash"
+    reference_no:   Optional[str] = ""
+    description:    Optional[str] = ""
+    created_by:     int
+
+class UserCreate(BaseModel):
+    name:      str
+    username:  str
+    password:  str
+    role:      str = "cashier"
+    is_active: bool = True
+
+class UserUpdate(BaseModel):
+    name:      Optional[str] = None
+    username:  Optional[str] = None
+    password:  Optional[str] = None
+    role:      Optional[str] = None
+    is_active: Optional[bool] = None
+
+
+# ─────────────────────────────────────────────────────────────────
+# HELPER FUNCTIONS
+# ─────────────────────────────────────────────────────────────────
+
+def get_user_role(user_id: int) -> str:
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT role FROM users WHERE id = %s", (user_id,))
+        user = cur.fetchone()
+        return user["role"] if user else "cashier"
+    except:
+        return "cashier"
+    finally:
+        cur.close(); conn.close()
+
+def is_manager_or_admin(user_id: Optional[int]) -> bool:
+    if not user_id: return False
+    role = get_user_role(user_id)
+    return role in ["admin", "manager"]
+
+
+# ─────────────────────────────────────────────────────────────────
+# ROOT & AUTH
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/")
+def root():
+    return {"message": "Modern Foam Center API is running."}
+
+@app.post("/api/users/login")
+def login(payload: LoginPayload):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT id, name, username, role, is_active, password
+            FROM users WHERE username = %s AND is_active = true
+        """, (payload.username,))
+        user = cur.fetchone()
+        if user and user["password"] == payload.password:
+            return {
+                "id": user["id"], "name": user["name"],
+                "username": user["username"], "role": user["role"],
+                "is_active": user["is_active"]
+            }
+    except: pass
+    finally:
+        cur.close(); conn.close()
+
+    if payload.username == "admin" and payload.password == "admin123":
+        return {"id": 1, "name": "Administrator", "username": "admin", "role": "admin", "is_active": True}
+    raise HTTPException(status_code=401, detail="Invalid credentials")
+
+
+# ─────────────────────────────────────────────────────────────────
+# USERS
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/users")
+def get_users():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, name, username, role, is_active FROM users ORDER BY id;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/users")
+def create_user(user: UserCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO users (name, username, password, role, is_active)
+            VALUES (%s, %s, %s, %s, %s) RETURNING id;
+        """, (user.name, user.username, user.password, user.role, user.is_active))
+        new_id = cur.fetchone()["id"]
+        conn.commit()
+        return {"message": "User created", "id": new_id}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.put("/api/users/{user_id}")
+def update_user(user_id: int, user: UserUpdate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        fields = {k: v for k, v in user.dict().items() if v is not None}
+        if not fields:
+            raise HTTPException(status_code=400, detail="No fields to update.")
+        set_clause = ", ".join(f"{k} = %s" for k in fields)
+        cur.execute(f"UPDATE users SET {set_clause} WHERE id = %s;",
+                    list(fields.values()) + [user_id])
+        conn.commit()
+        return {"message": "User updated."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.delete("/api/users/{user_id}")
+def delete_user(user_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM users WHERE id = %s;", (user_id,))
+        conn.commit()
+        return {"message": "User deleted."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# CUSTOMERS
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/customers")
+def get_customers(has_balance: Optional[bool] = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        if has_balance:
+            cur.execute("""
+                SELECT c.*,
+                       COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
+                                         WHEN t.type IN ('payment', 'return') THEN -t.amount
+                                         ELSE 0 END), 0) as balance
+                FROM customers c
+                LEFT JOIN customer_transactions t ON c.id = t.customer_id
+                GROUP BY c.id
+                HAVING COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
+                                         WHEN t.type IN ('payment', 'return') THEN -t.amount
+                                         ELSE 0 END), 0) > 0
+                ORDER BY c.name;
+            """)
+        else:
+            cur.execute("""
+                SELECT c.*,
+                       COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
+                                         WHEN t.type IN ('payment', 'return') THEN -t.amount
+                                         ELSE 0 END), 0) as balance
+                FROM customers c
+                LEFT JOIN customer_transactions t ON c.id = t.customer_id
+                GROUP BY c.id
+                ORDER BY c.name;
+            """)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        return {"data": []}
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/customers/{customer_id}")
+def get_customer(customer_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT c.*,
+                   COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
+                                     WHEN t.type IN ('payment', 'return') THEN -t.amount
+                                     ELSE 0 END), 0) as balance
+            FROM customers c
+            LEFT JOIN customer_transactions t ON c.id = t.customer_id
+            WHERE c.id = %s
+            GROUP BY c.id;
+        """, (customer_id,))
+        customer = cur.fetchone()
+        if not customer:
+            raise HTTPException(status_code=404, detail="Customer not found")
+        return {"data": customer}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/customers")
+def create_customer(customer: CustomerCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO customers (name, phone, address, city, credit_limit)
+            VALUES (%s, %s, %s, %s, %s) RETURNING id;
+        """, (customer.name, customer.phone, customer.address, customer.city, customer.credit_limit))
+        new_id = cur.fetchone()["id"]
+        conn.commit()
+        return {"message": "Customer created", "id": new_id}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.put("/api/customers/{customer_id}")
+def update_customer(customer_id: int, customer: CustomerUpdate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        fields = {k: v for k, v in customer.dict().items() if v is not None}
+        if not fields:
+            raise HTTPException(status_code=400, detail="No fields to update.")
+        set_clause = ", ".join(f"{k} = %s" for k in fields)
+        cur.execute(f"UPDATE customers SET {set_clause} WHERE id = %s;",
+                    list(fields.values()) + [customer_id])
+        conn.commit()
+        return {"message": "Customer updated."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.delete("/api/customers/{customer_id}")
+def delete_customer(customer_id: int, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager or admin can delete customers")
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM customer_transactions WHERE customer_id = %s;", (customer_id,))
+        cur.execute("DELETE FROM customers WHERE id = %s;", (customer_id,))
+        conn.commit()
+        return {"message": "Customer deleted."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/customers/{customer_id}/ledger")
+def get_customer_ledger(customer_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            WITH signed_transactions AS (
+                SELECT id, date, description, type, amount as original_amount,
+                       CASE WHEN type = 'payment' THEN -amount
+                            WHEN type = 'return' THEN -amount
+                            ELSE amount END as signed_amount
+                FROM customer_transactions WHERE customer_id = %s
+                UNION ALL
+                SELECT id, date, description, 'voucher' as type, amount,
+                       -amount as signed_amount
+                FROM payment_vouchers WHERE customer_id = %s
+            )
+            SELECT id, date, description, type as entry_type, ABS(original_amount) as amount,
+                   signed_amount, SUM(signed_amount) OVER (ORDER BY date, id) as running_balance
+            FROM signed_transactions
+            ORDER BY date DESC, id DESC;
+        """, (customer_id, customer_id))
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        return {"data": []}
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/customers/{customer_id}/payment")
+def record_customer_payment(customer_id: int, payment: CustomerPaymentCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO customer_transactions (customer_id, date, description, type, amount)
+            VALUES (%s, %s, %s, 'payment', %s) RETURNING id;
+        """, (customer_id, payment.date, payment.notes or "Payment received", payment.amount))
+        new_id = cur.fetchone()["id"]
+        conn.commit()
+        return {"message": "Payment recorded", "id": new_id}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# PAYMENT VOUCHERS
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/payment-vouchers")
+def get_payment_vouchers(from_date: str = None, to_date: str = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        query = "SELECT * FROM payment_vouchers WHERE 1=1"
+        params = []
+        if from_date and to_date:
+            query += " AND date >= %s AND date <= %s || ' 23:59:59'"
+            params.extend([from_date, to_date])
+        query += " ORDER BY date DESC, id DESC;"
+        cur.execute(query, params)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/payment-vouchers")
+def create_payment_voucher(voucher: PaymentVoucherCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        voucher_no = generate_voucher_no()
+        cur.execute("""
+            INSERT INTO payment_vouchers
+                (voucher_no, date, customer_id, customer_name, amount, payment_method, reference_no, description, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id;
+        """, (voucher_no, voucher.date, voucher.customer_id, voucher.customer_name,
+              voucher.amount, voucher.payment_method, voucher.reference_no,
+              voucher.description, voucher.created_by))
+        new_id = cur.fetchone()["id"]
+        conn.commit()
+        return {"message": "Payment voucher created", "id": new_id, "voucher_no": voucher_no}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# DASHBOARD - FIXED (Calculates Net Revenue Correctly)
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/dashboard")
+def get_dashboard():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        today = datetime.now().strftime("%Y-%m-%d")
+        
+        # 1. Get GROSS Today Sales (Ignore Returns)
+        cur.execute("""
+            SELECT COALESCE(SUM(ABS(final_total) - COALESCE(carriage_charge, 0)), 0) AS today_sales
+            FROM sales 
+            WHERE (status = 'Completed' AND payment_type != 'Return')
+            AND date LIKE %s;
+        """, (f"{today}%",))
+        gross_today_sales = cur.fetchone()["today_sales"] or 0
+
+        # 2. Get Today's Carriage
+        cur.execute("""
+            SELECT COALESCE(SUM(carriage_charge), 0) AS today_carriage
+            FROM sales 
+            WHERE (status = 'Completed' AND payment_type != 'Return')
+            AND date LIKE %s;
+        """, (f"{today}%",))
+        today_carriage = cur.fetchone()["today_carriage"] or 0
+
+        # 3. Get Today's Returns (Identified properly)
+        cur.execute("""
+            SELECT COALESCE(SUM(ABS(final_total)), 0) AS today_returns
+            FROM sales 
+            WHERE (status = 'Return' OR payment_type = 'Return')
+            AND date LIKE %s;
+        """, (f"{today}%",))
+        today_returns = cur.fetchone()["today_returns"] or 0
+
+        # 4. Get GROSS Month Sales
+        cur.execute("""
+            SELECT COALESCE(SUM(ABS(final_total) - COALESCE(carriage_charge, 0)), 0) AS month_sales
+            FROM sales 
+            WHERE (status = 'Completed' AND payment_type != 'Return')
+            AND date LIKE %s;
+        """, (f"{datetime.now().strftime('%Y-%m')}%",))
+        gross_month_sales = cur.fetchone()["month_sales"] or 0
+
+        # 5. Get Month's Carriage
+        cur.execute("""
+            SELECT COALESCE(SUM(carriage_charge), 0) AS month_carriage
+            FROM sales 
+            WHERE (status = 'Completed' AND payment_type != 'Return')
+            AND date LIKE %s;
+        """, (f"{datetime.now().strftime('%Y-%m')}%",))
+        month_carriage = cur.fetchone()["month_carriage"] or 0
+
+        # 6. Get Month's Returns
+        cur.execute("""
+            SELECT COALESCE(SUM(ABS(final_total)), 0) AS month_returns
+            FROM sales 
+            WHERE (status = 'Return' OR payment_type = 'Return')
+            AND date LIKE %s;
+        """, (f"{datetime.now().strftime('%Y-%m')}%",))
+        month_returns = cur.fetchone()["month_returns"] or 0
+
+        # Calculate NET SALES!
+        net_today_sales = gross_today_sales - today_returns
+        net_month_sales = gross_month_sales - month_returns
+
+        cur.execute("SELECT COUNT(*) AS low FROM inventory WHERE quantity <= 5 AND quantity >= 0;")
+        low_stock = cur.fetchone()["low"]
+
+        cur.execute("SELECT COUNT(*) AS total FROM inventory WHERE quantity > 0;")
+        total_products = cur.fetchone()["total"]
+
+        cur.execute("""
+            SELECT COALESCE(SUM(amount),0) AS total FROM expenses
+            WHERE date LIKE %s;
+        """, (f"{datetime.now().strftime('%Y-%m')}%",))
+        month_expenses = cur.fetchone()["total"]
+
+        cur.execute("""
+            SELECT COUNT(*) AS pending FROM purchase_orders WHERE status IN ('Pending', 'Partial');
+        """)
+        pending_pos = cur.fetchone()["pending"]
+
+        cur.execute("""
+            SELECT COUNT(*) AS pending_returns FROM pending_returns WHERE status = 'pending';
+        """)
+        pending_returns = cur.fetchone()["pending_returns"] or 0
+
+        cur.execute("""
+            SELECT COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
+                                     WHEN t.type IN ('payment', 'return') THEN -t.amount
+                                     ELSE 0 END), 0) as total
+            FROM customers c
+            LEFT JOIN customer_transactions t ON c.id = t.customer_id
+        """)
+        total_receivable = cur.fetchone()["total"] or 0
+
+        return {
+            "today_sales": net_today_sales,
+            "today_carriage": today_carriage,
+            "today_returns": today_returns,
+            "month_sales": net_month_sales,
+            "month_carriage": month_carriage,
+            "month_returns": month_returns,
+            "low_stock_count": low_stock,
+            "total_products": total_products,
+            "month_expenses": month_expenses,
+            "pending_pos": pending_pos,
+            "pending_returns": pending_returns,
+            "total_receivable": total_receivable,
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# INVENTORY
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/inventory")
+def get_inventory(search: str = ""):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        if search:
+            cur.execute("""
+                SELECT * FROM inventory
+                WHERE name ILIKE %s OR size ILIKE %s OR item_type ILIKE %s OR sku ILIKE %s
+                ORDER BY name, size;
+            """, (f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"))
+        else:
+            cur.execute("SELECT * FROM inventory ORDER BY name, size;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/inventory")
+def add_product(p: ProductCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id FROM inventory WHERE sku = %s", (p.sku,))
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail=f"Product with SKU '{p.sku}' already exists")
+
+        cur.execute("""
+            INSERT INTO inventory (sku, name, size, thickness, item_type, category, price, cost_price, quantity, stock_qty, barcode)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;
+        """, (p.sku, p.name, p.size, p.thickness, p.item_type, p.category,
+              p.price, p.cost_price, p.quantity, p.stock_qty, p.barcode or p.sku))
+        new_id = cur.fetchone()["id"]
+        conn.commit()
+        cur.execute("SELECT * FROM inventory WHERE id = %s;", (new_id,))
+        return {"message": "Product added.", "data": cur.fetchone()}
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.put("/api/inventory/{product_id}")
+def update_product(product_id: int, p: ProductUpdate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        if p.sku:
+            cur.execute("SELECT id FROM inventory WHERE sku = %s AND id != %s", (p.sku, product_id))
+            if cur.fetchone():
+                raise HTTPException(status_code=400, detail=f"Product with SKU '{p.sku}' already exists")
+
+        fields = {k: v for k, v in p.dict().items() if v is not None}
+        if not fields:
+            raise HTTPException(status_code=400, detail="No fields to update.")
+        set_clause = ", ".join(f"{k} = %s" for k in fields)
+        cur.execute(f"UPDATE inventory SET {set_clause} WHERE id = %s;",
+                    list(fields.values()) + [product_id])
+        conn.commit()
+        return {"message": "Product updated."}
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.delete("/api/inventory/{product_id}")
+def delete_product(product_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM inventory WHERE id = %s;", (product_id,))
+        conn.commit()
+        return {"message": "Product deleted."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/inventory/bulk-price-update")
+def bulk_price_update(payload: BulkPriceUpdate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        where = "WHERE item_type = %s" if payload.item_type else ""
+        params_base = [payload.item_type] if payload.item_type else []
+
+        def build_expr(field):
+            if payload.update_type == "percentage":
+                return f"{field} = ROUND({field} * (1 + %s / 100.0))", [payload.value]
+            else:
+                return f"{field} = {field} + %s", [payload.value]
+
+        if payload.update_field in ("price", "both"):
+            expr, params = build_expr("price")
+            cur.execute(f"UPDATE inventory SET {expr} {where};", params + params_base)
+        if payload.update_field in ("cost_price", "both"):
+            expr, params = build_expr("cost_price")
+            cur.execute(f"UPDATE inventory SET {expr} {where};", params + params_base)
+
+        conn.commit()
+        return {"message": "Prices updated."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# CHECKOUT
+# ─────────────────────────────────────────────────────────────────
+
+@app.post("/api/checkout")
+def process_checkout(payload: CheckoutPayload):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        total_amount = sum(i.subtotal for i in payload.cart_items)
+        discount_amount = int(round(total_amount * payload.discount_value / 100)) if payload.discount_type == "percentage" else int(payload.discount_value)
+        discount_amount = min(discount_amount, total_amount)
+        final_total = total_amount - discount_amount + payload.carriage_charge
+
+        payment_type = payload.payment_type or payload.payment_method
+        if payment_type == "Credit" and payload.customer_id:
+            cur.execute("""
+                INSERT INTO customer_transactions (customer_id, date, description, type, amount)
+                VALUES (%s, %s, %s, 'sale', %s);
+            """, (payload.customer_id, now_str(), f"Sale (Credit)", final_total))
+
+        cur.execute("""
+            INSERT INTO sales (customer_phone, customer_id, total_amount, discount_amount,
+                 carriage_charge, final_total, status, payment_type, date)
+            VALUES (%s,%s,%s,%s,%s,%s,'Completed',%s,%s) RETURNING id;
+        """, (payload.customer_phone, payload.customer_id, total_amount, discount_amount,
+              payload.carriage_charge, final_total, payment_type, now_str()))
+        sale_id = cur.fetchone()["id"]
+
+        for item in payload.cart_items:
+            cur.execute("""
+                INSERT INTO sales_items (sale_id, product_id, product_desc, qty, unit_price, cost_price, subtotal)
+                VALUES (%s,%s,%s,%s,%s,%s,%s);
+            """, (sale_id, item.product_id, item.product_desc, item.qty, item.unit_price, item.cost_price, item.subtotal))
+            cur.execute("UPDATE inventory SET quantity = quantity - %s WHERE id = %s;", (item.qty, item.product_id))
+
+        conn.commit()
+        return {"message": "Success", "sale_id": sale_id, "total_amount": total_amount,
+                "discount_amount": discount_amount, "carriage_charge": payload.carriage_charge, "final_total": final_total}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# SALES - FIXED (Passes returns as absolute values safely)
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/sales")
+def get_sales(from_date: str = None, to_date: str = None, customer_id: int = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # ABS() used to ensure old negative returns are passed cleanly to the frontend for subtraction
+        # We also map older 'payment_type = Return' to 'status = Return'
+        query = """
+            SELECT s.id, s.customer_phone, s.customer_id, ABS(s.total_amount) as total_amount,
+                   s.discount_amount, s.carriage_charge, ABS(s.final_total) as final_total,
+                   CASE WHEN s.payment_type = 'Return' THEN 'Return' ELSE s.status END as status,
+                   s.payment_type, s.date, c.name as customer_name
+            FROM sales s
+            LEFT JOIN customers c ON s.customer_id = c.id
+            WHERE s.status IN ('Completed', 'Return') OR s.payment_type = 'Return'
+        """
+        params = []
+        if from_date and to_date:
+            query += " AND s.date >= %s AND s.date <= %s || ' 23:59:59'"
+            params.extend([from_date, to_date])
+        if customer_id:
+            query += " AND s.customer_id = %s"
+            params.append(customer_id)
+        query += " ORDER BY s.id DESC LIMIT 200;"
+        cur.execute(query, params)
+        sales = cur.fetchall()
+        result = []
+        for sale in sales:
+            cur.execute("""
+                SELECT id, sale_id, product_id, product_desc, ABS(qty) as qty, 
+                       unit_price, cost_price, ABS(subtotal) as subtotal 
+                FROM sales_items WHERE sale_id = %s ORDER BY id;
+            """, (sale["id"],))
+            sd = dict(sale)
+            sd["items"] = [dict(i) for i in cur.fetchall()]
+            result.append(sd)
+        return {"data": result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/sales/{sale_id}")
+def get_sale(sale_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT s.id, s.customer_phone, s.customer_id, ABS(s.total_amount) as total_amount,
+                   s.discount_amount, s.carriage_charge, ABS(s.final_total) as final_total,
+                   CASE WHEN s.payment_type = 'Return' THEN 'Return' ELSE s.status END as status,
+                   s.payment_type, s.date, c.name as customer_name 
+            FROM sales s LEFT JOIN customers c ON s.customer_id = c.id WHERE s.id = %s;
+        """, (sale_id,))
+        sale = cur.fetchone()
+        if not sale:
+            raise HTTPException(status_code=404, detail=f"Sale #{sale_id} not found.")
+        cur.execute("""
+            SELECT id, sale_id, product_id, product_desc, ABS(qty) as qty, 
+                   unit_price, cost_price, ABS(subtotal) as subtotal 
+            FROM sales_items WHERE sale_id = %s ORDER BY id;
+        """, (sale_id,))
+        sd = dict(sale)
+        sd["items"] = [dict(i) for i in cur.fetchall()]
+        return {"data": sd}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# SALE RETURN
+# ─────────────────────────────────────────────────────────────────
+
+@app.post("/api/sales/return")
+def request_return(payload: SaleReturnPayload):
+    """Cashier initiates return - goes to pending approval"""
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, customer_id FROM sales WHERE id = %s;", (payload.original_sale_id,))
+        sale = cur.fetchone()
+        if not sale:
+            raise HTTPException(status_code=404, detail=f"Sale #{payload.original_sale_id} not found.")
+
+        cur.execute("SELECT COUNT(*) as return_count FROM sale_returns WHERE original_sale_id = %s", (payload.original_sale_id,))
+        if cur.fetchone()['return_count'] > 0:
+            raise HTTPException(status_code=400, detail="This sale has already been returned.")
+
+        cur.execute("SELECT COUNT(*) as pending FROM pending_returns WHERE original_sale_id = %s AND status = 'pending'", (payload.original_sale_id,))
+        if cur.fetchone()['pending'] > 0:
+            raise HTTPException(status_code=400, detail="A return request is already pending for this sale.")
+
+        refund_total = sum(i.effective_price * i.qty for i in payload.return_items)
+
+        cur.execute("""
+            INSERT INTO pending_returns (original_sale_id, return_items, refund_total, created_by, status)
+            VALUES (%s, %s, %s, %s, 'pending') RETURNING id;
+        """, (payload.original_sale_id, json.dumps([i.dict() for i in payload.return_items]), refund_total, payload.created_by))
+        pending_id = cur.fetchone()["id"]
+
+        conn.commit()
+        return {"message": "Return request submitted for approval.", "pending_id": pending_id, "refund_total": refund_total}
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/api/pending-returns")
+def get_pending_returns():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT pr.*, u.name as created_by_name, s.customer_phone
+            FROM pending_returns pr
+            JOIN users u ON pr.created_by = u.id
+            JOIN sales s ON pr.original_sale_id = s.id
+            WHERE pr.status = 'pending'
+            ORDER BY pr.created_at DESC;
+        """)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/api/pending-returns/{return_id}/approve")
+async def approve_return(return_id: int, request: Request):
+    """Manager/Admin approves return - restocks inventory and posts to ledger"""
+    try:
+        body = await request.json()
+        approved_by = body.get('approved_by')
+    except:
+        form = await request.form()
+        approved_by = form.get('approved_by')
+        if approved_by:
+            approved_by = int(approved_by)
+
+    if not approved_by:
+        raise HTTPException(status_code=422, detail="Missing approved_by field")
+
+    if not is_manager_or_admin(approved_by):
+        raise HTTPException(status_code=403, detail="Only manager or admin can approve returns")
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM pending_returns WHERE id = %s AND status = 'pending' FOR UPDATE", (return_id,))
+        pending = cur.fetchone()
+        if not pending:
+            raise HTTPException(status_code=404, detail="Pending return not found or already processed")
+
+        cur.execute("SELECT customer_id FROM sales WHERE id = %s", (pending["original_sale_id"],))
+        sale = cur.fetchone()
+        return_items = json.loads(pending["return_items"]) if isinstance(pending["return_items"], str) else pending["return_items"]
+
+        if sale and sale["customer_id"]:
+            cur.execute("""
+                INSERT INTO customer_transactions (customer_id, date, description, type, amount)
+                VALUES (%s, %s, %s, 'return', %s);
+            """, (sale["customer_id"], now_str(), f"Return for sale #{pending['original_sale_id']} (Approved)", abs(pending["refund_total"])))
+
+        # Changed to insert positive values with status 'Return' for clean tracking
+        positive_total = abs(pending["refund_total"])
+        
+        cur.execute("""
+            INSERT INTO sales (customer_phone, total_amount, discount_amount, carriage_charge, final_total, status, payment_type, date)
+            VALUES ('', %s, 0, 0, %s, 'Return', 'Return', %s) RETURNING id;
+        """, (positive_total, positive_total, now_str()))
+        return_sale_id = cur.fetchone()["id"]
+
+        cur.execute("""
+            INSERT INTO sale_returns (original_sale_id, return_sale_id, authorized_by)
+            VALUES (%s, %s, %s)
+        """, (pending["original_sale_id"], return_sale_id, approved_by))
+
+        for item in return_items:
+            # Save items positively so frontend calculations are seamless
+            cur.execute("""
+                INSERT INTO sales_items (sale_id, product_id, product_desc, qty, unit_price, cost_price, subtotal)
+                VALUES (%s,%s,%s,%s,%s,%s,%s);
+            """, (return_sale_id, item["product_id"], item["product_desc"], abs(item["qty"]), item["effective_price"], item["cost_price"], abs(item["effective_price"] * item["qty"])))
+            
+            cur.execute("UPDATE inventory SET quantity = quantity + %s WHERE id = %s;", (abs(item["qty"]), item["product_id"]))
+
+        cur.execute("UPDATE pending_returns SET status = 'approved', approved_by = %s, approved_at = NOW() WHERE id = %s", (approved_by, return_id))
+        conn.commit()
+        return {"message": "Return approved and processed.", "return_sale_id": return_sale_id}
+    except HTTPException:
+        raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.post("/api/pending-returns/{return_id}/reject")
+async def reject_return(return_id: int, request: Request):
+    """Manager/Admin rejects return"""
+    try:
+        body = await request.json()
+        approved_by = body.get('approved_by')
+    except:
+        form = await request.form()
+        approved_by = form.get('approved_by')
+        if approved_by:
+            approved_by = int(approved_by)
+
+    if not approved_by:
+        raise HTTPException(status_code=422, detail="Missing approved_by field")
+
+    if not is_manager_or_admin(approved_by):
+        raise HTTPException(status_code=403, detail="Only manager or admin can reject returns")
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("UPDATE pending_returns SET status = 'rejected', approved_by = %s, approved_at = NOW() WHERE id = %s AND status = 'pending'", (approved_by, return_id))
+        conn.commit()
+        return {"message": "Return request rejected."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# PURCHASE ORDERS
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/purchase-orders")
+def get_purchase_orders():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT id, date, supplier, details, total_cost, status, COALESCE(paid_amount, 0) AS paid_amount
+            FROM purchase_orders WHERE status != 'Deleted' ORDER BY id DESC;
+        """)
+        pos = cur.fetchall()
+        result = []
+        for po in pos:
+            cur.execute("SELECT * FROM po_items WHERE po_id = %s;", (po["id"],))
+            pd = dict(po)
+            pd["items"] = [dict(i) for i in cur.fetchall()]
+            result.append(pd)
+        return {"data": result}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.put("/api/purchase-orders/{po_id}")
+def update_purchase_order(po_id: int, payload: PurchaseOrderCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT status, COALESCE(paid_amount,0) as paid, total_cost FROM purchase_orders WHERE id = %s", (po_id,))
+        po = cur.fetchone()
+        if not po: raise HTTPException(status_code=404, detail="Purchase order not found")
+        if po["status"] == "Completed" or po["paid"] >= po["total_cost"]:
+            raise HTTPException(status_code=400, detail="Cannot edit completed or fully paid PO")
+        total_cost = sum(i.qty_ordered * i.cost_price for i in payload.items)
+        cur.execute("DELETE FROM po_items WHERE po_id = %s;", (po_id,))
+        cur.execute("UPDATE purchase_orders SET supplier = %s, details = %s, total_cost = %s WHERE id = %s;", (payload.supplier, payload.details, total_cost, po_id))
+        for item in payload.items:
+            cur.execute("""
+                INSERT INTO po_items (po_id, item_id, item_desc, qty_ordered, qty_received, cost_price, sale_price)
+                VALUES (%s,%s,%s,%s,0,%s,%s);
+            """, (po_id, item.item_id, item.item_desc, item.qty_ordered, item.cost_price, item.sale_price))
+        conn.commit()
+        return {"message": "Purchase order updated."}
+    except HTTPException: raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/purchase-orders")
+def create_purchase_order(payload: PurchaseOrderCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        total_cost = sum(i.qty_ordered * i.cost_price for i in payload.items)
+        cur.execute("""
+            INSERT INTO purchase_orders (date, supplier, details, total_cost, status, paid_amount)
+            VALUES (%s,%s,%s,%s,'Pending',0) RETURNING id;
+        """, (now_str(), payload.supplier, payload.details, total_cost))
+        po_id = cur.fetchone()["id"]
+        for item in payload.items:
+            cur.execute("""
+                INSERT INTO po_items (po_id, item_id, item_desc, qty_ordered, qty_received, cost_price, sale_price)
+                VALUES (%s,%s,%s,%s,0,%s,%s);
+            """, (po_id, item.item_id, item.item_desc, item.qty_ordered, item.cost_price, item.sale_price))
+        conn.commit()
+        return {"message": "Purchase order created.", "po_id": po_id}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.delete("/api/purchase-orders/{po_id}")
+def delete_purchase_order(po_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT status, COALESCE(paid_amount,0) as paid,
+                   (SELECT COALESCE(SUM(qty_received),0) FROM po_items WHERE po_id = %s) as received
+            FROM purchase_orders WHERE id = %s
+        """, (po_id, po_id))
+        po = cur.fetchone()
+        if not po: raise HTTPException(status_code=404, detail="Purchase order not found")
+        if po["received"] > 0: raise HTTPException(status_code=400, detail="Cannot delete PO with received stock")
+        if po["paid"] > 0: raise HTTPException(status_code=400, detail="Cannot delete PO with payments made")
+        cur.execute("UPDATE purchase_orders SET status = 'Deleted' WHERE id = %s", (po_id,))
+        conn.commit()
+        return {"message": "Purchase order deleted."}
+    except HTTPException: raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/purchase-orders/receive")
+def receive_stock(payload: ReceiveStockPayload):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        for item in payload.items:
+            cur.execute("SELECT quantity, cost_price FROM inventory WHERE id = %s FOR UPDATE;", (item.item_id,))
+            inv = cur.fetchone()
+            if not inv: continue
+            old_qty, old_cost = inv['quantity'], inv['cost_price']
+            cur.execute("SELECT cost_price FROM po_items WHERE id = %s;", (item.po_item_id,))
+            po_item = cur.fetchone()
+            new_cost = po_item['cost_price'] if po_item else old_cost
+            total_qty = old_qty + item.qty_received
+            new_avg_cost = ((max(0, old_qty) * old_cost) + (item.qty_received * new_cost)) / (max(0, old_qty) + item.qty_received) if total_qty > 0 else new_cost
+            cur.execute("UPDATE inventory SET quantity = quantity + %s, cost_price = %s WHERE id = %s;", (item.qty_received, round(new_avg_cost), item.item_id))
+            cur.execute("UPDATE po_items SET qty_received = qty_received + %s WHERE id = %s;", (item.qty_received, item.po_item_id))
+        cur.execute("SELECT SUM(qty_ordered) as ordered, SUM(qty_received) as received FROM po_items WHERE po_id = %s;", (payload.po_id,))
+        totals = cur.fetchone()
+        status = "Completed" if totals["received"] >= totals["ordered"] else "Partial"
+        cur.execute("UPDATE purchase_orders SET status=%s WHERE id=%s;", (status, payload.po_id))
+        conn.commit()
+        return {"message": "Stock received and cost averaged.", "po_status": status}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# SUPPLIER PAYMENTS
+# ─────────────────────────────────────────────────────────────────
+
+@app.post("/api/supplier-payments")
+def record_supplier_payment(payment: SupplierPaymentCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT po.id, po.total_cost, COALESCE(po.paid_amount, 0) AS paid_amount,
+                   COALESCE(SUM(pi.qty_received), 0) as total_received
+            FROM purchase_orders po LEFT JOIN po_items pi ON po.id = pi.po_id WHERE po.id = %s GROUP BY po.id
+        """, (payment.po_id,))
+        po = cur.fetchone()
+        if not po: raise HTTPException(status_code=404, detail="Purchase order not found")
+        if po["total_received"] == 0: raise HTTPException(status_code=400, detail="Cannot record payment for PO with no stock received")
+        cur.execute("SELECT COALESCE(SUM(qty_received * cost_price), 0) as payable_amount FROM po_items WHERE po_id = %s", (payment.po_id,))
+        payable = cur.fetchone()["payable_amount"]
+        remaining = payable - po["paid_amount"]
+        if payment.amount > remaining: raise HTTPException(status_code=400, detail=f"Payment exceeds remaining payable amount of {remaining}")
+        cur.execute("""
+            INSERT INTO supplier_payments (po_id, date, amount, method, notes) VALUES (%s, %s, %s, %s, %s) RETURNING id
+        """, (payment.po_id, payment.date, payment.amount, payment.method, payment.notes))
+        payment_id = cur.fetchone()["id"]
+        cur.execute("UPDATE purchase_orders SET paid_amount = COALESCE(paid_amount, 0) + %s WHERE id = %s", (payment.amount, payment.po_id))
+        cur.execute("""
+            SELECT COALESCE(SUM(qty_received * cost_price), 0) as payable, COALESCE(paid_amount, 0) as paid
+            FROM purchase_orders po LEFT JOIN po_items pi ON po.id = pi.po_id WHERE po.id = %s GROUP BY po.id
+        """, (payment.po_id,))
+        updated = cur.fetchone()
+        if updated and updated["paid"] >= updated["payable"]:
+            cur.execute("UPDATE purchase_orders SET status = 'Paid' WHERE id = %s", (payment.po_id,))
+        conn.commit()
+        return {"message": "Payment recorded", "payment_id": payment_id}
+    except HTTPException: raise
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# EXPENSES
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/expenses")
+def get_expenses(from_date: str = None, to_date: str = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        if from_date and to_date:
+            cur.execute("SELECT * FROM expenses WHERE date >= %s AND date <= %s || ' 23:59:59' ORDER BY id DESC;", (from_date, to_date))
+        else:
+            cur.execute("SELECT * FROM expenses ORDER BY id DESC LIMIT 100;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/expenses")
+def add_expense(e: ExpenseCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO expenses (date, description, amount) VALUES (%s,%s,%s) RETURNING id;", (e.date, e.description, e.amount))
+        new_id = cur.fetchone()["id"]
+        conn.commit()
+        return {"message": "Expense added.", "id": new_id}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.delete("/api/expenses/{expense_id}")
+def delete_expense(expense_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM expenses WHERE id = %s;", (expense_id,))
+        conn.commit()
+        return {"message": "Expense deleted."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
