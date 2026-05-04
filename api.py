@@ -420,26 +420,52 @@ def delete_customer(customer_id: int, user_id: Optional[int] = None):
 def get_customer_ledger(customer_id: int):
     conn = get_db(); cur = conn.cursor()
     try:
+        # FIXED: Removed the messy UNION. We will now ensure ALL transactions 
+        # (including vouchers) post directly to customer_transactions.
         cur.execute("""
-            WITH signed_transactions AS (
-                SELECT id, date, description, type, amount as original_amount,
-                       CASE WHEN type = 'payment' THEN -amount
+            SELECT id, date, description, type as entry_type, amount,
+                   CASE WHEN type = 'payment' THEN -amount
+                        WHEN type = 'return' THEN -amount
+                        ELSE amount END as signed_amount,
+                   SUM(CASE WHEN type = 'payment' THEN -amount
                             WHEN type = 'return' THEN -amount
-                            ELSE amount END as signed_amount
-                FROM customer_transactions WHERE customer_id = %s
-                UNION ALL
-                SELECT id, date, description, 'voucher' as type, amount,
-                       -amount as signed_amount
-                FROM payment_vouchers WHERE customer_id = %s
-            )
-            SELECT id, date, description, type as entry_type, ABS(original_amount) as amount,
-                   signed_amount, SUM(signed_amount) OVER (ORDER BY date, id) as running_balance
-            FROM signed_transactions
+                            ELSE amount END) OVER (ORDER BY date, id) as running_balance
+            FROM customer_transactions 
+            WHERE customer_id = %s
             ORDER BY date DESC, id DESC;
-        """, (customer_id, customer_id))
+        """, (customer_id,))
         return {"data": cur.fetchall()}
     except Exception as e:
         return {"data": []}
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/payment-vouchers")
+def create_payment_voucher(voucher: PaymentVoucherCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        voucher_no = generate_voucher_no()
+        cur.execute("""
+            INSERT INTO payment_vouchers
+                (voucher_no, date, customer_id, customer_name, amount, payment_method, reference_no, description, created_by)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) RETURNING id;
+        """, (voucher_no, voucher.date, voucher.customer_id, voucher.customer_name,
+              voucher.amount, voucher.payment_method, voucher.reference_no,
+              voucher.description, voucher.created_by))
+        new_id = cur.fetchone()["id"]
+        
+        # FIXED: Automatically link the voucher to the Customer Ledger!
+        if voucher.customer_id:
+            cur.execute("""
+                INSERT INTO customer_transactions (customer_id, date, description, type, amount)
+                VALUES (%s, %s, %s, 'payment', %s);
+            """, (voucher.customer_id, voucher.date, f"Voucher {voucher_no} - {voucher.description}", voucher.amount))
+
+        conn.commit()
+        return {"message": "Payment voucher created", "id": new_id, "voucher_no": voucher_no}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
 
@@ -1226,6 +1252,59 @@ def delete_expense(expense_id: int):
         return {"message": "Expense deleted."}
     except Exception as e:
         conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+# ─────────────────────────────────────────────────────────────────
+# DAY CLOSE / SHIFT REPORT
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/reports/shift")
+def get_shift_report(date: str = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # Default to today if no date is provided
+        target_date = date if date else datetime.now().strftime("%Y-%m-%d")
+        like_date = f"{target_date}%"
+        
+        # 1. Cash Sales
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date LIKE %s AND status = 'Completed' AND payment_type = 'Cash'", (like_date,))
+        cash_sales = cur.fetchone()['val']
+        
+        # 2. Bank/Card Sales
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date LIKE %s AND status = 'Completed' AND payment_type = 'Bank'", (like_date,))
+        bank_sales = cur.fetchone()['val']
+
+        # 3. Credit Sales (Added to ledger, no cash received)
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date LIKE %s AND status = 'Completed' AND payment_type = 'Credit'", (like_date,))
+        credit_sales = cur.fetchone()['val']
+        
+        # 4. Cash Returns (Money handed back to customers)
+        cur.execute("SELECT COALESCE(SUM(ABS(final_total)), 0) as val FROM sales WHERE date LIKE %s AND (status = 'Return' OR payment_type = 'Return')", (like_date,))
+        cash_returns = cur.fetchone()['val']
+        
+        # 5. Shop Expenses (Money taken out of the till)
+        cur.execute("SELECT COALESCE(SUM(amount), 0) as val FROM expenses WHERE date LIKE %s", (like_date,))
+        expenses = cur.fetchone()['val']
+
+        # 6. Payment Vouchers (Cash received today from previous credit sales)
+        cur.execute("SELECT COALESCE(SUM(amount), 0) as val FROM payment_vouchers WHERE date LIKE %s AND payment_method = 'Cash'", (like_date,))
+        cash_vouchers = cur.fetchone()['val']
+        
+        # The ultimate formula for the physical cash drawer:
+        expected_cash = cash_sales + cash_vouchers - cash_returns - expenses
+        
+        return {
+            "date": target_date,
+            "cash_sales": cash_sales,
+            "bank_sales": bank_sales,
+            "credit_sales": credit_sales,
+            "cash_returns": cash_returns,
+            "expenses": expenses,
+            "cash_vouchers": cash_vouchers,
+            "expected_cash": expected_cash
+        }
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()

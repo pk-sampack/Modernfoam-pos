@@ -3,8 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
-import '../../utils.dart';
-import '../../models.dart';
+import '../../../utils.dart';
 
 // ═══════════════════════════════════════════════════════════════
 // VENDORS LIST SCREEN
@@ -836,7 +835,6 @@ class _CreateBillScreenState extends State<CreateBillScreen> {
   bool _saving = false;
 
   void _addItem() {
-    final amountCtrl = TextEditingController();
     final descCtrl = TextEditingController();
     final qtyCtrl = TextEditingController(text: '1');
     final priceCtrl = TextEditingController();

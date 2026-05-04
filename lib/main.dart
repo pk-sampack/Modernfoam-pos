@@ -2,7 +2,7 @@
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
-
+import 'screens/shift_report.dart';
 import 'utils.dart';
 import 'screens/pos.dart';
 import 'screens/inventory.dart';
@@ -11,7 +11,7 @@ import 'screens/reports.dart';
 import 'screens/customers.dart';
 import 'screens/pending_returns.dart';
 import 'screens/payment_voucher.dart';
-
+import 'screens/accounting.dart';
 void main() async {
   // Required so we can use async before runApp
   WidgetsFlutterBinding.ensureInitialized(); 
@@ -177,10 +177,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
       {'icon': Icons.receipt_long, 'label': 'Payment Voucher', 'color': Colors.deepPurple, 'route': const PaymentVoucherScreen(), 'always': true},
       {'icon': Icons.inventory_2, 'label': 'Inventory', 'color': Colors.blue, 'route': const InventoryScreen(), 'always': false},
       {'icon': Icons.receipt, 'label': 'Purchase Orders', 'color': Colors.orange, 'route': const PurchaseOrdersScreen(), 'always': false},
-      {'icon': Icons.account_balance, 'label': 'Accounts', 'color': Colors.brown, 'route': const AccountsScreen(), 'always': false},
+      {'icon': Icons.account_balance, 'label': 'ERP & Accounts', 'color': Colors.brown, 'route': AccountingHubScreen(), 'always': false},
       {'icon': Icons.bar_chart, 'label': 'Reports', 'color': Colors.teal, 'route': const ReportsMenuScreen(), 'always': false},
       {'icon': Icons.pending_actions, 'label': 'Pending Returns', 'color': Colors.amber, 'route': const PendingReturnsScreen(), 'always': false},
       {'icon': Icons.settings, 'label': 'Settings', 'color': Colors.blueGrey, 'route': const SettingsScreen(), 'always': false},
+      {'icon': Icons.lock_clock, 'label': 'Day Close', 'color': Colors.deepOrange, 'route': const ShiftReportScreen(), 'always': true},
     ];
 
     final tiles = allTiles.where((t) {

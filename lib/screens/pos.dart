@@ -32,12 +32,13 @@ class _POSScreenState extends State<POSScreen> {
     try {
       final res = await http.get(Uri.parse('$kApiUrl/api/inventory'));
       if (!mounted) return;
-      if (res.statusCode == 200)
+      if (res.statusCode == 200) {
         setState(() {
           _inventory = (json.decode(res.body)['data'] as List)
               .map((j) => Product.fromJson(j)).toList();
           _loading = false;
         });
+      }
     } catch (_) { if (mounted) setState(() => _loading = false); }
   }
 
@@ -46,7 +47,8 @@ class _POSScreenState extends State<POSScreen> {
     final ms = p.name.toLowerCase().contains(_q.toLowerCase()) ||
                p.size.toLowerCase().contains(_q.toLowerCase()) ||
                p.thickness.toLowerCase().contains(_q.toLowerCase());
-    return mc && ms;
+    // Only show items that are actually in stock
+    return mc && ms && p.quantity > 0;
   }).toList();
 
   List<String> get _cats => ['All',
@@ -110,7 +112,7 @@ class _POSScreenState extends State<POSScreen> {
         )),
         const SizedBox(height: 6),
         Expanded(child: list.isEmpty
-            ? const Center(child: Text('No items found.', style: TextStyle(color: Colors.grey)))
+            ? const Center(child: Text('No items found or in stock.', style: TextStyle(color: Colors.grey)))
             : GridView.builder(
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
                 gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
@@ -118,29 +120,27 @@ class _POSScreenState extends State<POSScreen> {
                   crossAxisSpacing: 10, mainAxisSpacing: 10),
                 itemCount: list.length,
                 itemBuilder: (_, i) {
-                  final p = list[i]; final oos = p.quantity <= 0;
-                  return IgnorePointer(ignoring: oos, child: Opacity(opacity: oos ? 0.4 : 1,
-                    child: InkWell(onTap: () => _add(p),
-                      child: Card(elevation: 2, color: Colors.white,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                        child: Padding(padding: const EdgeInsets.all(10),
-                          child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-                            Text(p.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
-                                textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis),
-                            const SizedBox(height: 2),
-                            Text([p.size, p.thickness].where((s) => s.isNotEmpty).join(' · '),
-                                style: TextStyle(color: Colors.grey[600], fontSize: 10), textAlign: TextAlign.center),
-                            if (oos) const Text('Out of Stock',
-                                style: TextStyle(color: Colors.red, fontSize: 10, fontWeight: FontWeight.bold))
-                            else Text('Qty: ${p.quantity}', style: TextStyle(color: Colors.grey[500], fontSize: 9)),
-                            const Spacer(),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                              decoration: BoxDecoration(color: Colors.green[50],
-                                  borderRadius: BorderRadius.circular(6)),
-                              child: Text('PKR ${p.price}',
-                                  style: const TextStyle(color: kGreen, fontWeight: FontWeight.bold, fontSize: 13))),
-                          ]))))));
+                  final p = list[i];
+                  return InkWell(
+                    onTap: () => _add(p),
+                    child: Card(elevation: 2, color: Colors.white,
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                      child: Padding(padding: const EdgeInsets.all(10),
+                        child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
+                          Text(p.name, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                              textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          const SizedBox(height: 2),
+                          Text([p.size, p.thickness].where((s) => s.isNotEmpty).join(' · '),
+                              style: TextStyle(color: Colors.grey[600], fontSize: 10), textAlign: TextAlign.center),
+                          Text('Qty: ${p.quantity}', style: TextStyle(color: Colors.grey[500], fontSize: 9)),
+                          const Spacer(),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                            decoration: BoxDecoration(color: Colors.green[50],
+                                borderRadius: BorderRadius.circular(6)),
+                            child: Text('PKR ${p.price}',
+                                style: const TextStyle(color: kGreen, fontWeight: FontWeight.bold, fontSize: 13))),
+                        ]))));
                 })),
         Container(
           padding: const EdgeInsets.all(16),
@@ -239,10 +239,11 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
   String   _discType  = 'flat';
   String   _payMethod = 'Cash';
   Customer? _customer;
-  final _discCtrl     = TextEditingController(text: '0');
-  final _carriageCtrl = TextEditingController(text: '0');
-  final _paidCtrl     = TextEditingController(text: '0');
-  bool  _processing   = false;
+  final _discCtrl        = TextEditingController(text: '0');
+  final _carriageCtrl    = TextEditingController(text: '0');
+  final _paidCtrl        = TextEditingController(text: '0');
+  final _walkInPhoneCtrl = TextEditingController(); 
+  bool  _processing      = false;
 
   late Map<int, int>                   _priceOverrides;
   late Map<int, TextEditingController> _priceCtrlMap;
@@ -280,7 +281,10 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
 
   @override
   void dispose() {
-    _discCtrl.dispose(); _carriageCtrl.dispose(); _paidCtrl.dispose();
+    _discCtrl.dispose(); 
+    _carriageCtrl.dispose(); 
+    _paidCtrl.dispose();
+    _walkInPhoneCtrl.dispose();
     for (final c in _priceCtrlMap.values) c.dispose();
     for (final fn in _priceFocusMap.values) fn.dispose();
     super.dispose();
@@ -331,7 +335,7 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
     setState(() => _processing = true);
     try {
       final payload = <String, dynamic>{
-        'customer_phone':  _customer?.phone ?? '',
+        'customer_phone':  _customer != null ? _customer!.phone : _walkInPhoneCtrl.text.trim(),
         'customer_id':     _customer?.id,
         'discount_type':   _discType,
         'discount_value':  double.tryParse(_discCtrl.text) ?? 0,
@@ -407,6 +411,15 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
         ),
         const SizedBox(height: 14),
 
+        if (_customer == null) ...[
+          TextField(
+            controller: _walkInPhoneCtrl,
+            keyboardType: TextInputType.phone,
+            decoration: kField('Walk-in Customer Mobile No. (Optional)', icon: Icons.phone_android),
+          ),
+          const SizedBox(height: 14),
+        ],
+
         ...widget.cart.map((c) {
           final p  = c['product'] as Product; final q = c['qty'] as int;
           final ep = effectivePrice(p);
@@ -421,7 +434,7 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
                 focusNode: _priceFocusMap[p.id],
                 keyboardType: TextInputType.number,
                 inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
                 decoration: InputDecoration(
                   prefixText: 'PKR ',
                   isDense: true,
@@ -647,20 +660,28 @@ class ReceiptScreen extends StatelessWidget {
     buf.writeln('─────────────────────');
     if (discountAmount > 0) buf.writeln('🏷 Discount:  - PKR $discountAmount');
     if (carriageCharge > 0) buf.writeln('🚚 Carriage:  + PKR $carriageCharge');
-    if (paymentType == 'Credit')
+    if (paymentType == 'Credit') {
       buf.writeln('💳 Credit Sale (balance added to account)');
+    }
     buf..writeln('💰 *TOTAL: PKR $grandTotal*')
        ..writeln('Thank you! 🙏')
        ..writeln('')
        ..writeln('📋 *DISCLAIMER:*')
-       ..writeln('Warranty limited to manufacturing defects only.')
-       ..writeln('Original receipt & warranty card required for claims.');
+       ..writeln('Warranty is limited to manufacturing defects only.')
+       ..writeln('The manufacturing company is solely responsible for all warranty claims.')
+       ..writeln('To claim warranty, the original purchase receipt and warranty card must be presented.');
+    
     final enc = Uri.encodeComponent(buf.toString());
     final app = Uri.parse('whatsapp://send?text=$enc');
     final web = Uri.parse('https://wa.me/?text=$enc');
-    if (await canLaunchUrl(app)) await launchUrl(app);
-    else if (await canLaunchUrl(web)) await launchUrl(web, mode: LaunchMode.externalApplication);
-    else if (ctx.mounted) showSnack(ctx, 'WhatsApp not found.', color: Colors.red);
+    
+    if (await canLaunchUrl(app)) {
+      await launchUrl(app);
+    } else if (await canLaunchUrl(web)) {
+      await launchUrl(web, mode: LaunchMode.externalApplication);
+    } else if (ctx.mounted) {
+      showSnack(ctx, 'WhatsApp not found.', color: Colors.red);
+    }
   }
 
   Future<void> _print() async {
@@ -719,7 +740,6 @@ class ReceiptScreen extends StatelessWidget {
           if (paymentType == 'Credit')
             pw.Text('** Credit Sale **', style: const pw.TextStyle(fontSize: 10)),
           pw.SizedBox(height: 10),
-          // Disclaimer in printed receipt
           pw.Container(
             margin: const pw.EdgeInsets.only(top: 8),
             padding: const pw.EdgeInsets.all(8),
@@ -853,7 +873,6 @@ class ReceiptScreen extends StatelessWidget {
               const Divider(height: 14),
               _rr('GRAND TOTAL', 'PKR $grandTotal', kGreen, bold: true, sz: 18),
               
-              // Disclaimer
               _buildDisclaimer(),
               
               const SizedBox(height: 24),
@@ -978,7 +997,7 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
               Text('Return Request Submitted'),
             ]),
             content: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-              Text('Your return request has been submitted for approval.', style: const TextStyle(fontSize: 14)),
+              const Text('Your return request has been submitted for approval.', style: TextStyle(fontSize: 14)),
               const SizedBox(height: 12),
               Container(padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(color: Colors.grey[100], borderRadius: BorderRadius.circular(8)),
