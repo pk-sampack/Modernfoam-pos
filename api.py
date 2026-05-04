@@ -1308,3 +1308,108 @@ def get_shift_report(date: str = None):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+        # ─────────────────────────────────────────────────────────────────
+# PHASE 2: VENDORS & ACCOUNTS PAYABLE
+# ─────────────────────────────────────────────────────────────────
+
+class VendorCreate(BaseModel):
+    vendor_code: Optional[str] = ""
+    name: str
+    phone: Optional[str] = ""
+    address: Optional[str] = ""
+    opening_balance: int = 0
+
+class VendorTransactionCreate(BaseModel):
+    date: str
+    transaction_type: str # 'bill' (you owe them) or 'payment' (you paid them)
+    amount: int
+    description: Optional[str] = ""
+    bank_account_id: Optional[int] = None # Used to deduct money from Bank
+
+@app.get("/api/vendors")
+def get_vendors():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # Calculate exactly how much we owe the vendor (Bills - Payments + Opening Balance)
+        cur.execute("""
+            SELECT v.*,
+                   COALESCE(SUM(CASE WHEN t.transaction_type = 'bill' THEN t.amount
+                                     WHEN t.transaction_type = 'payment' THEN -t.amount
+                                     ELSE 0 END), 0) + v.opening_balance as balance
+            FROM vendors v
+            LEFT JOIN vendor_transactions t ON v.id = t.vendor_id
+            GROUP BY v.id
+            ORDER BY v.name;
+        """)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/vendors")
+def create_vendor(v: VendorCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            INSERT INTO vendors (vendor_code, name, phone, address, opening_balance)
+            VALUES (%s, %s, %s, %s, %s) RETURNING id;
+        """, (v.vendor_code, v.name, v.phone, v.address, v.opening_balance))
+        conn.commit()
+        return {"message": "Vendor created"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/vendors/{vendor_id}/ledger")
+def get_vendor_ledger(vendor_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT id, date, description, transaction_type, amount,
+                   CASE WHEN transaction_type = 'bill' THEN amount
+                        WHEN transaction_type = 'payment' THEN -amount
+                        ELSE amount END as signed_amount,
+                   SUM(CASE WHEN transaction_type = 'bill' THEN amount
+                            WHEN transaction_type = 'payment' THEN -amount
+                            ELSE amount END) OVER (ORDER BY date, id) as running_balance
+            FROM vendor_transactions 
+            WHERE vendor_id = %s
+            ORDER BY date DESC, id DESC;
+        """, (vendor_id,))
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        return {"data": []}
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/vendors/{vendor_id}/transactions")
+def add_vendor_transaction(vendor_id: int, t: VendorTransactionCreate):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # 1. Record the transaction in the Vendor's Ledger
+        cur.execute("""
+            INSERT INTO vendor_transactions (vendor_id, date, transaction_type, description, amount)
+            VALUES (%s, %s, %s, %s, %s) RETURNING id;
+        """, (vendor_id, t.date, t.transaction_type, t.description, t.amount))
+        
+        # 2. ERP MAGIC: If it is a payment AND a bank account was selected, deduct the money from the bank!
+        if t.transaction_type == 'payment' and t.bank_account_id:
+            cur.execute("""
+                INSERT INTO bank_transactions (bank_account_id, date, transaction_type, description, amount)
+                VALUES (%s, %s, 'withdrawal', %s, %s);
+            """, (t.bank_account_id, t.date, f"Payment to Vendor #{vendor_id} - {t.description}", t.amount))
+            
+            cur.execute("""
+                UPDATE bank_accounts SET current_balance = current_balance - %s WHERE id = %s;
+            """, (t.amount, t.bank_account_id))
+
+        conn.commit()
+        return {"message": "Transaction recorded successfully"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
