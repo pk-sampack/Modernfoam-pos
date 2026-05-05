@@ -1606,6 +1606,7 @@ def get_trial_balance():
     finally:
         cur.close(); conn.close()
         # ─────────────────────────────────────────────────────────────────
+# ─────────────────────────────────────────────────────────────────
 # PROFIT & LOSS (INCOME STATEMENT)
 # ─────────────────────────────────────────────────────────────────
 
@@ -1626,11 +1627,12 @@ def get_profit_loss(from_date: str = None, to_date: str = None):
             FROM chart_of_accounts c
             JOIN journal_entry_lines jl ON c.id = jl.account_id
             JOIN journal_entries je ON jl.journal_entry_id = je.id
-            WHERE c.account_type IN ('Revenue', 'Expense')
+            WHERE c.account_code LIKE '4%%' OR c.account_code LIKE '5%%' 
+               OR LOWER(TRIM(c.account_type)) IN ('revenue', 'expense', 'income')
             {date_filter}
             GROUP BY c.id, c.account_code, c.account_name, c.account_type
             HAVING COALESCE(SUM(jl.debit_amount), 0) > 0 OR COALESCE(SUM(jl.credit_amount), 0) > 0
-            ORDER BY c.account_type DESC, c.account_code;
+            ORDER BY c.account_code;
         """
         cur.execute(query, params)
         return {"data": cur.fetchall()}

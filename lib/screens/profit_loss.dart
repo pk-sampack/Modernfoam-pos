@@ -35,12 +35,16 @@ class _ProfitLossScreenState extends State<ProfitLossScreen> {
           int debit = (acc['total_debit'] as num).toInt();
           int credit = (acc['total_credit'] as num).toInt();
           
-          if (acc['account_type'] == 'Revenue') {
+          // Make it bulletproof: Check strings safely OR check the 4000/5000 GL codes
+          String type = acc['account_type'].toString().toLowerCase().trim();
+          String code = acc['account_code'].toString();
+          
+          if (type.contains('revenue') || type.contains('income') || code.startsWith('4')) {
             int balance = credit - debit; // Revenue normal balance is Credit
             acc['balance'] = balance;
             revTotal += balance;
             revList.add(acc);
-          } else if (acc['account_type'] == 'Expense') {
+          } else if (type.contains('expense') || type.contains('cogs') || code.startsWith('5')) {
             int balance = debit - credit; // Expense normal balance is Debit
             acc['balance'] = balance;
             expTotal += balance;
