@@ -12,6 +12,7 @@ import 'screens/customers.dart';
 import 'screens/pending_returns.dart';
 import 'screens/payment_voucher.dart';
 import 'screens/accounting.dart';
+
 void main() async {
   // Required so we can use async before runApp
   WidgetsFlutterBinding.ensureInitialized(); 
@@ -89,7 +90,6 @@ class _LoginScreenState extends State<LoginScreen> {
         return;
       }
     } catch (e) {
-      // THIS IS THE CATCH BLOCK THAT WAS MISSING
       debugPrint('API Login error: $e'); 
     }
 
@@ -142,7 +142,7 @@ class _LoginScreenState extends State<LoginScreen> {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// DASHBOARD SCREEN
+// DASHBOARD SCREEN (WIRED TO ERP GL)
 // ═══════════════════════════════════════════════════════════════
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
@@ -177,7 +177,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       {'icon': Icons.receipt_long, 'label': 'Payment Voucher', 'color': Colors.deepPurple, 'route': const PaymentVoucherScreen(), 'always': true},
       {'icon': Icons.inventory_2, 'label': 'Inventory', 'color': Colors.blue, 'route': const InventoryScreen(), 'always': false},
       {'icon': Icons.receipt, 'label': 'Purchase Orders', 'color': Colors.orange, 'route': const PurchaseOrdersScreen(), 'always': false},
-      {'icon': Icons.account_balance, 'label': 'ERP & Accounts', 'color': Colors.brown, 'route': AccountingHubScreen(), 'always': false},
+      {'icon': Icons.account_balance, 'label': 'ERP & Accounts', 'color': Colors.brown, 'route': const AccountingHubScreen(), 'always': false},
       {'icon': Icons.bar_chart, 'label': 'Reports', 'color': Colors.teal, 'route': const ReportsMenuScreen(), 'always': false},
       {'icon': Icons.pending_actions, 'label': 'Pending Returns', 'color': Colors.amber, 'route': const PendingReturnsScreen(), 'always': false},
       {'icon': Icons.settings, 'label': 'Settings', 'color': Colors.blueGrey, 'route': const SettingsScreen(), 'always': false},
@@ -202,7 +202,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           IconButton(icon: const Icon(Icons.refresh, color: Colors.white), onPressed: _loadStats),
           IconButton(icon: const Icon(Icons.logout, color: Colors.white),
               onPressed: () async {
-                await AppSession.clear(); // Wipes data from storage
+                await AppSession.clear(); 
                 if (context.mounted) {
                   Navigator.pushReplacementNamed(context, '/login');
                 }
@@ -214,26 +214,29 @@ class _DashboardScreenState extends State<DashboardScreen> {
         onRefresh: _loadStats,
         child: ListView(padding: const EdgeInsets.all(16), children: [
           if (!_loading) ...[
-            // Row 1: Today Sales and Month Sales
+            // 🟢 ERP ROW 1: Revenue vs Profit
             Row(children: [
-              _statCard('Today Sales', 'PKR ${_stats['today_sales'] ?? 0}', Icons.today, Colors.green),
+              _statCard('Today\'s Revenue', 'PKR ${_stats['today_sales'] ?? 0}', Icons.trending_up, Colors.green),
               const SizedBox(width: 10),
-              _statCard('Month Sales', 'PKR ${_stats['month_sales'] ?? 0}', Icons.calendar_month, Colors.blue),
+              _statCard('Today\'s Profit', 'PKR ${_stats['today_profit'] ?? 0}', Icons.account_balance_wallet, Colors.teal),
             ]),
             const SizedBox(height: 10),
-            // Row 2: Low Stock and Receivable
+            
+            // 🟢 ERP ROW 2: The Vault
+            Row(children: [
+              _statCard('Cash in Hand', 'PKR ${_stats['total_cash'] ?? 0}', Icons.payments, Colors.blue),
+              const SizedBox(width: 10),
+              _statCard('Receivables', 'PKR ${_stats['total_receivable'] ?? 0}', Icons.handshake, Colors.purple),
+            ]),
+            const SizedBox(height: 10),
+            
+            // 🟢 ROW 3: Alerts
             Row(children: [
               _statCard('Low Stock', '${_stats['low_stock_count'] ?? 0} items', Icons.warning_amber, Colors.orange),
               const SizedBox(width: 10),
-              _statCard('Receivable', 'PKR ${_stats['total_receivable'] ?? 0}', Icons.account_balance, Colors.purple),
+              _statCard('Payables (AP)', 'PKR ${_stats['total_payable'] ?? 0}', Icons.outbox, Colors.red),
             ]),
-            const SizedBox(height: 10),
-            // Row 3: Returns
-            Row(children: [
-              _statCard('Today Returns', 'PKR ${_stats['today_returns'] ?? 0}', Icons.assignment_return, Colors.red),
-              const SizedBox(width: 10),
-              _statCard('Month Returns', 'PKR ${_stats['month_returns'] ?? 0}', Icons.assignment_return_outlined, Colors.red),
-            ]),
+
             if (_stats['pending_returns'] != null && _stats['pending_returns'] > 0) ...[
               const SizedBox(height: 10),
               Container(
@@ -279,6 +282,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
+  // The missing _statCard method is right here at the bottom of the Dashboard logic!
   Widget _statCard(String label, String value, IconData icon, MaterialColor color) =>
       Expanded(child: Container(
         padding: const EdgeInsets.all(14),

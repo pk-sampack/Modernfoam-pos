@@ -586,7 +586,7 @@ def create_payment_voucher(voucher: PaymentVoucherCreate):
 
 
 # ─────────────────────────────────────────────────────────────────
-# DASHBOARD
+# DASHBOARD (WIRED TO GENERAL LEDGER)
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/dashboard")
@@ -594,60 +594,49 @@ def get_dashboard():
     conn = get_db(); cur = conn.cursor()
     try:
         today = datetime.now().strftime("%Y-%m-%d")
-        
-        cur.execute("""
-            SELECT COALESCE(SUM(ABS(final_total) - COALESCE(carriage_charge, 0)), 0) AS today_sales
-            FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
-        """, (f"{today}%",))
-        gross_today_sales = cur.fetchone()["today_sales"] or 0
+        month_prefix = datetime.now().strftime("%Y-%m")
 
-        cur.execute("""
-            SELECT COALESCE(SUM(carriage_charge), 0) AS today_carriage
-            FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
-        """, (f"{today}%",))
-        today_carriage = cur.fetchone()["today_carriage"] or 0
+        # ERP Helper: Get All-Time Balance for an Account
+        def get_gl_balance(acct_prefix, normal_balance='debit'):
+            query = """
+                SELECT COALESCE(SUM(jl.credit_amount), 0) as cr, COALESCE(SUM(jl.debit_amount), 0) as dr
+                FROM journal_entry_lines jl
+                JOIN chart_of_accounts c ON jl.account_id = c.id
+                WHERE c.account_code LIKE %s
+            """
+            cur.execute(query, (acct_prefix + '%%',))
+            res = cur.fetchone()
+            return (res['cr'] - res['dr']) if normal_balance == 'credit' else (res['dr'] - res['cr'])
 
-        cur.execute("""
-            SELECT COALESCE(SUM(ABS(final_total)), 0) AS today_returns
-            FROM sales 
-            WHERE (status = 'Return' OR payment_type = 'Return') AND date LIKE %s;
-        """, (f"{today}%",))
-        today_returns = cur.fetchone()["today_returns"] or 0
+        # ERP Helper: Get Balance for a Specific Time Period
+        def get_gl_period(acct_prefix, date_like, normal_balance='credit'):
+            query = """
+                SELECT COALESCE(SUM(jl.credit_amount), 0) as cr, COALESCE(SUM(jl.debit_amount), 0) as dr
+                FROM journal_entry_lines jl
+                JOIN journal_entries je ON jl.journal_entry_id = je.id
+                JOIN chart_of_accounts c ON jl.account_id = c.id
+                WHERE c.account_code LIKE %s AND je.date::text LIKE %s
+            """
+            cur.execute(query, (acct_prefix + '%%', date_like + '%%'))
+            res = cur.fetchone()
+            return (res['cr'] - res['dr']) if normal_balance == 'credit' else (res['dr'] - res['cr'])
 
-        cur.execute("""
-            SELECT COALESCE(SUM(ABS(final_total) - COALESCE(carriage_charge, 0)), 0) AS month_sales
-            FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
-        """, (f"{datetime.now().strftime('%Y-%m')}%",))
-        gross_month_sales = cur.fetchone()["month_sales"] or 0
+        # Calculate exact Financials from the Double-Entry Engine!
+        today_sales    = get_gl_period('4', today, 'credit')
+        today_expenses = get_gl_period('5', today, 'debit')
+        month_sales    = get_gl_period('4', month_prefix, 'credit')
+        month_expenses = get_gl_period('5', month_prefix, 'debit')
 
-        cur.execute("""
-            SELECT COALESCE(SUM(carriage_charge), 0) AS month_carriage
-            FROM sales 
-            WHERE (status = 'Completed' AND payment_type != 'Return') AND date LIKE %s;
-        """, (f"{datetime.now().strftime('%Y-%m')}%",))
-        month_carriage = cur.fetchone()["month_carriage"] or 0
+        total_receivable = get_gl_balance('12', 'debit')
+        total_cash       = get_gl_balance('10', 'debit')
+        total_payable    = get_gl_balance('20', 'credit')
 
-        cur.execute("""
-            SELECT COALESCE(SUM(ABS(final_total)), 0) AS month_returns
-            FROM sales 
-            WHERE (status = 'Return' OR payment_type = 'Return') AND date LIKE %s;
-        """, (f"{datetime.now().strftime('%Y-%m')}%",))
-        month_returns = cur.fetchone()["month_returns"] or 0
-
-        net_today_sales = gross_today_sales - today_returns
-        net_month_sales = gross_month_sales - month_returns
-
+        # Get Operational Stats
         cur.execute("SELECT COUNT(*) AS low FROM inventory WHERE quantity <= 5 AND quantity >= 0;")
         low_stock = cur.fetchone()["low"]
 
         cur.execute("SELECT COUNT(*) AS total FROM inventory WHERE quantity > 0;")
         total_products = cur.fetchone()["total"]
-
-        cur.execute("SELECT COALESCE(SUM(amount),0) AS total FROM expenses WHERE date LIKE %s;", (f"{datetime.now().strftime('%Y-%m')}%",))
-        month_expenses = cur.fetchone()["total"]
 
         cur.execute("SELECT COUNT(*) AS pending FROM purchase_orders WHERE status IN ('Pending', 'Partial');")
         pending_pos = cur.fetchone()["pending"]
@@ -655,27 +644,26 @@ def get_dashboard():
         cur.execute("SELECT COUNT(*) AS pending_returns FROM pending_returns WHERE status = 'pending';")
         pending_returns = cur.fetchone()["pending_returns"] or 0
 
-        cur.execute("""
-            SELECT COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount
-                                     WHEN t.type IN ('payment', 'return') THEN -t.amount
-                                     ELSE 0 END), 0) as total
-            FROM customers c LEFT JOIN customer_transactions t ON c.id = t.customer_id
-        """)
-        total_receivable = cur.fetchone()["total"] or 0
-
         return {
-            "today_sales": net_today_sales,
-            "today_carriage": today_carriage,
-            "today_returns": today_returns,
-            "month_sales": net_month_sales,
-            "month_carriage": month_carriage,
-            "month_returns": month_returns,
+            # Legacy keys (Keeps your old frontend from breaking)
+            "today_sales": today_sales,
+            "today_carriage": 0,
+            "today_returns": 0,
+            "month_sales": month_sales,
+            "month_carriage": 0,
+            "month_returns": 0,
             "low_stock_count": low_stock,
             "total_products": total_products,
             "month_expenses": month_expenses,
             "pending_pos": pending_pos,
             "pending_returns": pending_returns,
             "total_receivable": total_receivable,
+            
+            # --- NEW ERP FINANCIAL KEYS ---
+            "today_profit": today_sales - today_expenses,
+            "month_profit": month_sales - month_expenses,
+            "total_cash": total_cash,
+            "total_payable": total_payable
         }
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
