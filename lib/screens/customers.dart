@@ -6,6 +6,7 @@ import 'dart:convert';
 
 import '../models.dart';
 import '../utils.dart';
+import 'customer_statement.dart'; // <-- Added the import here!
 
 // ═══════════════════════════════════════════════════════════════
 // CUSTOMER LIST SCREEN
@@ -156,6 +157,16 @@ class _CustomerListScreenState extends State<CustomerListScreen> {
                                 if (c.creditLimit > 0) Text('Limit: PKR ${c.creditLimit}', style: TextStyle(color: Colors.grey[500], fontSize: 10)),
                               ]),
                               const SizedBox(width: 4),
+                              
+                              // 🟢 HERE IS THE NEW STATEMENT BUTTON!
+                              IconButton(
+                                icon: const Icon(Icons.receipt_long, color: Colors.indigo),
+                                tooltip: 'View Statement',
+                                onPressed: () {
+                                  Navigator.push(context, MaterialPageRoute(builder: (_) => CustomerStatementScreen(customer: c)));
+                                },
+                              ),
+                              
                               PopupMenuButton<String>(
                                 icon: const Icon(Icons.more_vert, size: 20),
                                 onSelected: (v) async {

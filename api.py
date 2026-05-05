@@ -1628,3 +1628,26 @@ def get_profit_loss(from_date: str = None, to_date: str = None):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+        # ─────────────────────────────────────────────────────────────────
+# CUSTOMER STATEMENT (ACCOUNTS RECEIVABLE LEDGER)
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/customers/{customer_id}/statement")
+def get_customer_statement(customer_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        query = """
+            SELECT je.date, je.entry_no, jl.description, 
+                   jl.debit_amount, jl.credit_amount
+            FROM journal_entry_lines jl
+            JOIN journal_entries je ON jl.journal_entry_id = je.id
+            JOIN chart_of_accounts c ON jl.account_id = c.id
+            WHERE jl.customer_id = %s AND c.account_code LIKE '12%%'
+            ORDER BY je.date ASC, je.id ASC;
+        """
+        cur.execute(query, (customer_id,))
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
