@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 import '../utils.dart';
+import 'vendor_statement.dart'; // <-- Added the import here!
 
 // ═══════════════════════════════════════════════════════════════
 // VENDORS SCREEN
@@ -134,21 +135,40 @@ class _VendorsScreenState extends State<VendorsScreen> {
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                     subtitle: Text(v['phone'] ?? ''),
-                    trailing: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      crossAxisAlignment: CrossAxisAlignment.end,
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        const Text(
-                          'You Owe:',
-                          style: TextStyle(fontSize: 10, color: Colors.grey),
+                        Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          crossAxisAlignment: CrossAxisAlignment.end,
+                          children: [
+                            const Text(
+                              'You Owe:',
+                              style: TextStyle(fontSize: 10, color: Colors.grey),
+                            ),
+                            Text(
+                              'PKR $balance',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 16,
+                                color: balance > 0 ? Colors.red[700] : Colors.green[700],
+                              ),
+                            ),
+                          ],
                         ),
-                        Text(
-                          'PKR $balance',
-                          style: TextStyle(
-                            fontWeight: FontWeight.bold,
-                            fontSize: 16,
-                            color: balance > 0 ? Colors.red[700] : Colors.green[700],
-                          ),
+                        const SizedBox(width: 8),
+                        // 🟢 HERE IS THE NEW STATEMENT BUTTON!
+                        IconButton(
+                          icon: const Icon(Icons.receipt_long, color: Colors.blueGrey),
+                          tooltip: 'View Statement',
+                          onPressed: () {
+                            Navigator.push(
+                              context,
+                              MaterialPageRoute(
+                                builder: (_) => VendorStatementScreen(vendor: v),
+                              ),
+                            );
+                          },
                         ),
                       ],
                     ),

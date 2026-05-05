@@ -2,6 +2,9 @@
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
+import 'package:printing/printing.dart';
 import '../utils.dart';
 import '../models.dart';
 
@@ -30,7 +33,6 @@ class _CustomerStatementScreenState extends State<CustomerStatementScreen> {
         for (var row in data) {
           int debit = (row['debit_amount'] as num).toInt();
           int credit = (row['credit_amount'] as num).toInt();
-          // Receivables increase with Debits (Purchases) and decrease with Credits (Payments)
           runningBalance += (debit - credit);
           row['balance'] = runningBalance;
         }
@@ -47,6 +49,102 @@ class _CustomerStatementScreenState extends State<CustomerStatementScreen> {
     }
   }
 
+  // ═══════════════════════════════════════════════════════════════
+  // PDF GENERATION LOGIC
+  // ═══════════════════════════════════════════════════════════════
+  Future<void> _generateAndPrintPDF() async {
+    final doc = pw.Document();
+
+    doc.addPage(
+      pw.MultiPage(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(32),
+        build: (pw.Context context) {
+          return [
+            // Header
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text('Modern Foam Center', style: pw.TextStyle(fontSize: 24, fontWeight: pw.FontWeight.bold, color: PdfColors.indigo700)),
+                    pw.Text('Point of Sale & ERP System', style: const pw.TextStyle(fontSize: 12, color: PdfColors.grey700)),
+                  ]
+                ),
+                pw.Text('STATEMENT OF ACCOUNT', style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold)),
+              ]
+            ),
+            pw.SizedBox(height: 10),
+            pw.Divider(thickness: 2, color: PdfColors.indigo100),
+            pw.SizedBox(height: 20),
+
+            // Customer Info & Balances
+            pw.Row(
+              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text('Billed To:', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: PdfColors.grey600)),
+                    pw.Text(widget.customer.name, style: pw.TextStyle(fontSize: 16, fontWeight: pw.FontWeight.bold)),
+                    if (widget.customer.phone.isNotEmpty) pw.Text(widget.customer.phone),
+                  ]
+                ),
+                pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.end,
+                  children: [
+                    pw.Text('Date Generated:', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: PdfColors.grey600)),
+                    pw.Text(DateTime.now().toString().substring(0, 10)),
+                    pw.SizedBox(height: 10),
+                    pw.Text('Total Outstanding:', style: pw.TextStyle(fontSize: 11, fontWeight: pw.FontWeight.bold, color: PdfColors.grey600)),
+                    pw.Text('PKR $_totalBalance', style: pw.TextStyle(fontSize: 18, fontWeight: pw.FontWeight.bold, color: _totalBalance > 0 ? PdfColors.red700 : PdfColors.green700)),
+                  ]
+                ),
+              ]
+            ),
+            pw.SizedBox(height: 30),
+
+            // Data Table
+            pw.TableHelper.fromTextArray(
+              headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, color: PdfColors.white, fontSize: 10),
+              headerDecoration: const pw.BoxDecoration(color: PdfColors.indigo500),
+              cellStyle: const pw.TextStyle(fontSize: 10),
+              cellPadding: const pw.EdgeInsets.symmetric(vertical: 6, horizontal: 4),
+              cellAlignment: pw.Alignment.centerRight,
+              cellAlignments: {
+                0: pw.Alignment.centerLeft,
+                1: pw.Alignment.centerLeft,
+                2: pw.Alignment.centerLeft,
+              },
+              headers: ['Date', 'Ref', 'Description', 'Charged (Dr)', 'Paid (Cr)', 'Balance'],
+              data: _ledger.map((row) {
+                final debit = (row['debit_amount'] as num).toInt();
+                final credit = (row['credit_amount'] as num).toInt();
+                return [
+                  row['date']?.toString().substring(0, 10) ?? '',
+                  row['entry_no']?.toString() ?? '',
+                  row['description']?.toString() ?? '',
+                  debit > 0 ? debit.toString() : '-',
+                  credit > 0 ? credit.toString() : '-',
+                  row['balance'].toString(),
+                ];
+              }).toList(),
+            ),
+          ];
+        },
+      ),
+    );
+
+    // This pops open the native print/save dialog!
+    await Printing.layoutPdf(
+      onLayout: (PdfPageFormat format) async => doc.save(),
+      name: 'Statement_${widget.customer.name.replaceAll(' ', '_')}.pdf',
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -54,9 +152,11 @@ class _CustomerStatementScreenState extends State<CustomerStatementScreen> {
       appBar: AppBar(
         title: const Text('Statement of Account'),
         actions: [
-          IconButton(icon: const Icon(Icons.print, color: Colors.white), onPressed: () {
-            showSnack(context, 'Printing coming soon!');
-          })
+          IconButton(
+            icon: const Icon(Icons.print, color: Colors.white), 
+            tooltip: 'Print / Save PDF',
+            onPressed: _ledger.isEmpty ? null : _generateAndPrintPDF, // 🟢 Triggers the PDF!
+          )
         ],
       ),
       body: Column(

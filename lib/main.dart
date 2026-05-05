@@ -12,6 +12,8 @@ import 'screens/customers.dart';
 import 'screens/pending_returns.dart';
 import 'screens/payment_voucher.dart';
 import 'screens/accounting.dart';
+import 'screens/transfer_money.dart';
+import 'screens/expenses.dart'; // 🟢 Added Expenses Import!
 
 void main() async {
   // Required so we can use async before runApp
@@ -171,9 +173,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
   @override
   Widget build(BuildContext context) {
+    // 🟢 Expenses added here!
     final allTiles = [
       {'icon': Icons.shopping_cart, 'label': 'POS', 'color': Colors.green, 'route': const POSScreen(), 'always': true},
       {'icon': Icons.people, 'label': 'Customers', 'color': Colors.indigo, 'route': const CustomerListScreen(), 'always': true},
+      {'icon': Icons.money_off, 'label': 'Expenses', 'color': Colors.red, 'route': const ExpensesScreen(), 'always': true},
       {'icon': Icons.receipt_long, 'label': 'Payment Voucher', 'color': Colors.deepPurple, 'route': const PaymentVoucherScreen(), 'always': true},
       {'icon': Icons.inventory_2, 'label': 'Inventory', 'color': Colors.blue, 'route': const InventoryScreen(), 'always': false},
       {'icon': Icons.receipt, 'label': 'Purchase Orders', 'color': Colors.orange, 'route': const PurchaseOrdersScreen(), 'always': false},
@@ -182,6 +186,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       {'icon': Icons.pending_actions, 'label': 'Pending Returns', 'color': Colors.amber, 'route': const PendingReturnsScreen(), 'always': false},
       {'icon': Icons.settings, 'label': 'Settings', 'color': Colors.blueGrey, 'route': const SettingsScreen(), 'always': false},
       {'icon': Icons.lock_clock, 'label': 'Day Close', 'color': Colors.deepOrange, 'route': const ShiftReportScreen(), 'always': true},
+      {'icon': Icons.swap_horiz, 'label': 'Transfer', 'color': Colors.blueGrey, 'route': const TransferMoneyScreen(), 'always': true},
     ];
 
     final tiles = allTiles.where((t) {
@@ -282,7 +287,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  // The missing _statCard method is right here at the bottom of the Dashboard logic!
   Widget _statCard(String label, String value, IconData icon, MaterialColor color) =>
       Expanded(child: Container(
         padding: const EdgeInsets.all(14),

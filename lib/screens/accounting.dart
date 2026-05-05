@@ -7,6 +7,7 @@ import '../../utils.dart';
 import 'vendors.dart';
 import 'journal.dart';
 import 'profit_loss.dart';
+
 class AccountingHubScreen extends StatelessWidget {
   const AccountingHubScreen({super.key});
 
@@ -17,10 +18,9 @@ class AccountingHubScreen extends StatelessWidget {
       _tile(context, Icons.account_tree, 'Chart of Accounts', Colors.indigo, const ChartOfAccountsScreen()),
       _tile(context, Icons.account_balance, 'Bank Accounts', Colors.teal, const BankAccountsScreen()),
       const SizedBox(height: 20),
-      const Text('Coming in Phase 2 & 3:', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey)),
+      const Text('Ledgers & Reports:', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.grey)),
       _tile(context, Icons.storefront, 'Vendor Ledger (AP)', Colors.red, const VendorsScreen()),
       _tile(context, Icons.import_contacts, 'Journal Entries', Colors.deepPurple, const JournalEntriesScreen()),
-      _lockedTile(Icons.import_contacts, 'Journal Entries'),
       _tile(context, Icons.receipt_long, 'Trial Balance', Colors.blueGrey, const TrialBalanceScreen()),
       _tile(context, Icons.trending_up, 'Profit & Loss', Colors.teal, const ProfitLossScreen()),
     ]),
@@ -35,9 +35,6 @@ class AccountingHubScreen extends StatelessWidget {
           trailing: const Icon(Icons.arrow_forward_ios, size: 16),
           onTap: () => Navigator.push(ctx, MaterialPageRoute(builder: (_) => screen)),
         ));
-
-  Widget _lockedTile(IconData icon, String label) =>
-      ListTile(leading: Icon(icon, color: Colors.grey), title: Text(label, style: const TextStyle(color: Colors.grey)), trailing: const Icon(Icons.lock, color: Colors.grey, size: 16));
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -106,7 +103,7 @@ class _ChartOfAccountsScreenState extends State<ChartOfAccountsScreen> {
       itemBuilder: (_, i) {
         final a = _accounts[i];
         return Card(child: ListTile(
-          leading: CircleAvatar(backgroundColor: _typeColor(a['account_type']).withValues(alpha: 0.1), child: Text(a['account_type'][0], style: TextStyle(color: _typeColor(a['account_type']), fontWeight: FontWeight.bold))),
+          leading: CircleAvatar(backgroundColor: _typeColor(a['account_type']).withOpacity(0.1), child: Text(a['account_type'][0], style: TextStyle(color: _typeColor(a['account_type']), fontWeight: FontWeight.bold))),
           title: Text('${a['account_code']} - ${a['account_name']}', style: const TextStyle(fontWeight: FontWeight.bold)),
           subtitle: Text(a['account_type']),
         ));
@@ -171,8 +168,118 @@ class _BankAccountsScreenState extends State<BankAccountsScreen> {
           title: Text(b['bank_name'], style: const TextStyle(fontWeight: FontWeight.bold)),
           subtitle: Text('GL Code: ${b['account_code']}'),
           trailing: Text('PKR ${b['current_balance']}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Colors.green)),
+          // 🟢 ADDED THE ONTAP LISTENER HERE
+          onTap: () {
+            Navigator.push(context, MaterialPageRoute(builder: (_) => BankLedgerScreen(bank: b))).then((_) => _fetch());
+          },
         ));
       },
     ),
+  );
+}
+
+// ═══════════════════════════════════════════════════════════════
+// BANK LEDGER SCREEN (NEW)
+// ═══════════════════════════════════════════════════════════════
+class BankLedgerScreen extends StatefulWidget {
+  final Map<String, dynamic> bank;
+  const BankLedgerScreen({super.key, required this.bank});
+  @override State<BankLedgerScreen> createState() => _BankLedgerScreenState();
+}
+
+class _BankLedgerScreenState extends State<BankLedgerScreen> {
+  List<dynamic> _ledger = [];
+  bool _loading = true;
+  int _totalBalance = 0;
+
+  @override void initState() { super.initState(); _fetch(); }
+
+  Future<void> _fetch() async {
+    setState(() => _loading = true);
+    try {
+      final res = await http.get(Uri.parse('$kApiUrl/api/accounting/accounts/${widget.bank['id']}/ledger'));
+      if (res.statusCode == 200 && mounted) {
+        final data = json.decode(res.body)['data'] as List<dynamic>;
+        
+        int runningBal = 0;
+        for (var r in data) {
+          int dr = (r['debit_amount'] as num).toInt();
+          int cr = (r['credit_amount'] as num).toInt();
+          // Because Bank is an Asset: Debit increases money, Credit decreases money
+          runningBal += (dr - cr); 
+          r['balance'] = runningBal;
+        }
+
+        setState(() {
+          _ledger = data;
+          _totalBalance = runningBal;
+        });
+      }
+    } catch (_) {} finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: Text('${widget.bank['bank_name']} Ledger'), backgroundColor: Colors.teal),
+    body: _loading 
+      ? const Center(child: CircularProgressIndicator()) 
+      : Column(
+          children: [
+            Container(
+              padding: const EdgeInsets.all(20),
+              color: Colors.teal[50],
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  const Text('CURRENT BALANCE:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                  Text('PKR $_totalBalance', style: const TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: Colors.teal)),
+                ]
+              ),
+            ),
+            Expanded(
+              child: _ledger.isEmpty 
+                ? const Center(child: Text('No transactions yet.', style: TextStyle(fontSize: 16, color: Colors.grey))) 
+                : ListView.builder(
+                    padding: const EdgeInsets.all(12),
+                    itemCount: _ledger.length,
+                    itemBuilder: (_, i) {
+                      final r = _ledger[i];
+                      final dr = (r['debit_amount'] as num).toInt();
+                      final cr = (r['credit_amount'] as num).toInt();
+                      
+                      final isDeposit = dr > 0;
+                      
+                      return Card(
+                        margin: const EdgeInsets.only(bottom: 8),
+                        child: ListTile(
+                          leading: CircleAvatar(
+                            backgroundColor: isDeposit ? Colors.green[50] : Colors.red[50],
+                            child: Icon(
+                              isDeposit ? Icons.arrow_downward : Icons.arrow_upward, 
+                              color: isDeposit ? Colors.green : Colors.red
+                            ),
+                          ),
+                          title: Text(r['description'] ?? 'Transaction', style: const TextStyle(fontWeight: FontWeight.bold)),
+                          subtitle: Text('${r['date']}  •  Ref: ${r['entry_no']}'),
+                          trailing: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.end,
+                            children: [
+                              Text(
+                                isDeposit ? '+ PKR $dr' : '- PKR $cr', 
+                                style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14, color: isDeposit ? Colors.green : Colors.red)
+                              ),
+                              Text('Bal: PKR ${r['balance']}', style: const TextStyle(fontSize: 12, color: Colors.grey)),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+                  )
+            )
+          ]
+        )
   );
 }
