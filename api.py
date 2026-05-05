@@ -1605,3 +1605,36 @@ def get_trial_balance():
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+        # ─────────────────────────────────────────────────────────────────
+# PROFIT & LOSS (INCOME STATEMENT)
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/accounting/profit-loss")
+def get_profit_loss(from_date: str = None, to_date: str = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        date_filter = ""
+        params = []
+        if from_date and to_date:
+            date_filter = "AND je.date >= %s AND je.date <= %s || ' 23:59:59'"
+            params.extend([from_date, to_date])
+
+        query = f"""
+            SELECT c.account_code, c.account_name, c.account_type,
+                   COALESCE(SUM(jl.debit_amount), 0) as total_debit,
+                   COALESCE(SUM(jl.credit_amount), 0) as total_credit
+            FROM chart_of_accounts c
+            JOIN journal_entry_lines jl ON c.id = jl.account_id
+            JOIN journal_entries je ON jl.journal_entry_id = je.id
+            WHERE c.account_type IN ('Revenue', 'Expense')
+            {date_filter}
+            GROUP BY c.id, c.account_code, c.account_name, c.account_type
+            HAVING COALESCE(SUM(jl.debit_amount), 0) > 0 OR COALESCE(SUM(jl.credit_amount), 0) > 0
+            ORDER BY c.account_type DESC, c.account_code;
+        """
+        cur.execute(query, params)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()

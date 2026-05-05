@@ -6,7 +6,7 @@ import 'dart:convert';
 import '../../utils.dart';
 import 'vendors.dart';
 import 'journal.dart';
-
+import 'profit_loss.dart';
 class AccountingHubScreen extends StatelessWidget {
   const AccountingHubScreen({super.key});
 
@@ -22,6 +22,7 @@ class AccountingHubScreen extends StatelessWidget {
       _tile(context, Icons.import_contacts, 'Journal Entries', Colors.deepPurple, const JournalEntriesScreen()),
       _lockedTile(Icons.import_contacts, 'Journal Entries'),
       _tile(context, Icons.receipt_long, 'Trial Balance', Colors.blueGrey, const TrialBalanceScreen()),
+      _tile(context, Icons.trending_up, 'Profit & Loss', Colors.teal, const ProfitLossScreen()),
     ]),
   );
 
