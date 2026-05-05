@@ -1657,6 +1657,9 @@ def get_customer_statement(customer_id: int):
 
 @app.get("/api/system/migrate-opening-balances")
 def migrate_opening_balances():
+    import urllib.request
+    import json
+    
     conn = get_db(); cur = conn.cursor()
     try:
         # 1. Ensure 1200 - Accounts Receivable exists
@@ -1677,12 +1680,19 @@ def migrate_opening_balances():
         else:
             eq_id = eq_row['id']
 
-        # 3. Find all customers with an existing balance
-        cur.execute("SELECT id, name, balance FROM customers WHERE balance > 0")
-        customers = cur.fetchall()
+        # 3. Brilliant Trick: Hit your OWN api locally to get the perfectly calculated balances!
+        req = urllib.request.Request("http://127.0.0.1:8000/api/customers?has_balance=true")
+        with urllib.request.urlopen(req) as response:
+            api_res = json.loads(response.read().decode('utf-8'))
+            # Extract the list of customers from the JSON response
+            customers = api_res.get('data', api_res)
 
         migrated_count = 0
         for c in customers:
+            balance = int(c.get('balance', 0))
+            if balance <= 0:
+                continue
+                
             entry_no = f"OB-CUST-{c['id']}"
             
             # Check if we already migrated this customer to prevent duplicates
@@ -1694,20 +1704,20 @@ def migrate_opening_balances():
             cur.execute("""
                 INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type, reference_id)
                 VALUES (%s, CURRENT_DATE, %s, %s, %s, 'migration', %s) RETURNING id
-            """, (entry_no, f"Opening Balance: {c['name']}", c['balance'], c['balance'], c['id']))
+            """, (entry_no, f"Opening Balance: {c['name']}", balance, balance, c['id']))
             je_id = cur.fetchone()['id']
             
             # Line 1: Debit Accounts Receivable (Link to customer)
             cur.execute("""
                 INSERT INTO journal_entry_lines (journal_entry_id, account_id, customer_id, description, debit_amount, credit_amount)
                 VALUES (%s, %s, %s, 'Legacy System Balance Transfer', %s, 0)
-            """, (je_id, ar_id, c['id'], c['balance']))
+            """, (je_id, ar_id, c['id'], balance))
             
             # Line 2: Credit Opening Balance Equity 
             cur.execute("""
                 INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount)
                 VALUES (%s, %s, 'Legacy System Balance Transfer', 0, %s)
-            """, (je_id, eq_id, c['balance']))
+            """, (je_id, eq_id, balance))
             
             migrated_count += 1
 
