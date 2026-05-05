@@ -360,7 +360,7 @@ class _CustomerLedgerScreenState extends State<CustomerLedgerScreen> {
               body: json.encode({'date': dateCtrl.text, 'amount': amt, 'method': method, 'notes': noteCtrl.text}));
             if (res.statusCode == 200 && ctx.mounted) {
               Navigator.pop(ctx);
-              showSnack(context, 'Payment of PKR $amt recorded.');
+              showSnack(ctx, 'Payment of PKR $amt recorded.');
               _fetch();
             } else if (ctx.mounted) {
               showSnack(ctx, 'Failed to record payment.', color: Colors.red);

@@ -1651,3 +1651,71 @@ def get_customer_statement(customer_id: int):
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
+# ─────────────────────────────────────────────────────────────────
+# ONE-TIME SCRIPT: OPENING BALANCE MIGRATION
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/system/migrate-opening-balances")
+def migrate_opening_balances():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # 1. Ensure 1200 - Accounts Receivable exists
+        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code = '1200'")
+        ar_row = cur.fetchone()
+        if not ar_row:
+            cur.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type, description) VALUES ('1200', 'Accounts Receivable', 'Asset', 'Money owed by customers') RETURNING id")
+            ar_id = cur.fetchone()['id']
+        else:
+            ar_id = ar_row['id']
+
+        # 2. Ensure 3999 - Opening Balance Equity exists
+        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code = '3999'")
+        eq_row = cur.fetchone()
+        if not eq_row:
+            cur.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type, description) VALUES ('3999', 'Opening Balance Equity', 'Equity', 'Initial balances from legacy system') RETURNING id")
+            eq_id = cur.fetchone()['id']
+        else:
+            eq_id = eq_row['id']
+
+        # 3. Find all customers with an existing balance
+        cur.execute("SELECT id, name, balance FROM customers WHERE balance > 0")
+        customers = cur.fetchall()
+
+        migrated_count = 0
+        for c in customers:
+            entry_no = f"OB-CUST-{c['id']}"
+            
+            # Check if we already migrated this customer to prevent duplicates
+            cur.execute("SELECT id FROM journal_entries WHERE entry_no = %s", (entry_no,))
+            if cur.fetchone():
+                continue
+                
+            # Create the Journal Entry header
+            cur.execute("""
+                INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type, reference_id)
+                VALUES (%s, CURRENT_DATE, %s, %s, %s, 'migration', %s) RETURNING id
+            """, (entry_no, f"Opening Balance: {c['name']}", c['balance'], c['balance'], c['id']))
+            je_id = cur.fetchone()['id']
+            
+            # Line 1: Debit Accounts Receivable (Link to customer)
+            cur.execute("""
+                INSERT INTO journal_entry_lines (journal_entry_id, account_id, customer_id, description, debit_amount, credit_amount)
+                VALUES (%s, %s, %s, 'Legacy System Balance Transfer', %s, 0)
+            """, (je_id, ar_id, c['id'], c['balance']))
+            
+            # Line 2: Credit Opening Balance Equity 
+            cur.execute("""
+                INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount)
+                VALUES (%s, %s, 'Legacy System Balance Transfer', 0, %s)
+            """, (je_id, eq_id, c['balance']))
+            
+            migrated_count += 1
+
+        conn.commit()
+        return {"status": "success", "message": f"Successfully migrated {migrated_count} legacy customer balances into the General Ledger!"}
+        
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
