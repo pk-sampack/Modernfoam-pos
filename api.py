@@ -73,8 +73,8 @@ class CartItem(BaseModel):
     product_desc: str
     unit_price:   int
     cost_price:   int
-    qty:          int
-    subtotal:     int
+    qty:          float
+    subtotal:     float
 
 class CheckoutPayload(BaseModel):
     customer_phone:  Optional[str] = ""
@@ -92,7 +92,7 @@ class ReturnItem(BaseModel):
     product_desc:   str
     unit_price:     int
     cost_price:     int
-    qty:            int
+    qty:            float
     effective_price: int
 
 class SaleReturnPayload(BaseModel):
@@ -112,9 +112,10 @@ class ProductCreate(BaseModel):
     category:   Optional[str] = ""
     price:      int
     cost_price: int = 0
-    quantity:   int = 0
-    stock_qty:  int = 0
+    quantity:   float = 0
+    stock_qty:  float = 0
     barcode:    Optional[str] = ""
+    allow_decimal: bool = False
 
 class ProductUpdate(BaseModel):
     sku:        Optional[str]  = None
@@ -125,9 +126,10 @@ class ProductUpdate(BaseModel):
     category:   Optional[str]  = None
     price:      Optional[int]  = None
     cost_price: Optional[int]  = None
-    quantity:   Optional[int]  = None
-    stock_qty:  Optional[int]  = None
+    quantity:   Optional[float] = None
+    stock_qty:  Optional[float] = None
     barcode:    Optional[str]  = None
+    allow_decimal: Optional[bool] = None
 
 class BulkPriceUpdate(BaseModel):
     item_type:      Optional[str] = None
@@ -138,7 +140,7 @@ class BulkPriceUpdate(BaseModel):
 class POItem(BaseModel):
     item_id:    int
     item_desc:  str
-    qty_ordered: int
+    qty_ordered: float
     cost_price: int
     sale_price: int
 
@@ -842,10 +844,10 @@ def add_product(p: ProductCreate):
             raise HTTPException(status_code=400, detail=f"Product with SKU '{p.sku}' already exists")
 
         cur.execute("""
-            INSERT INTO inventory (sku, name, size, thickness, item_type, category, price, cost_price, quantity, stock_qty, barcode)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;
+            INSERT INTO inventory (sku, name, size, thickness, item_type, category, price, cost_price, quantity, stock_qty, barcode, allow_decimal)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;
         """, (p.sku, p.name, p.size, p.thickness, p.item_type, p.category,
-              p.price, p.cost_price, p.quantity, p.stock_qty, p.barcode or p.sku))
+              p.price, p.cost_price, p.quantity, p.stock_qty, p.barcode or p.sku, p.allow_decimal))
         new_id = cur.fetchone()["id"]
         conn.commit()
         cur.execute("SELECT * FROM inventory WHERE id = %s;", (new_id,))
