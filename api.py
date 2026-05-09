@@ -10,6 +10,9 @@ import os
 import json
 import uuid
 from dotenv import load_dotenv
+import hashlib
+import hmac
+import secrets
 
 load_dotenv()
 DB_URL = os.getenv("DATABASE_URL")
@@ -17,11 +20,44 @@ DB_URL = os.getenv("DATABASE_URL")
 app = FastAPI(title="Modern Foam Center ERP API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"], allow_credentials=True,
+    # Flutter app does not use cookies; keep credentials off to avoid "*" + credentials issues in browsers.
+    allow_origins=["*"], allow_credentials=False,
     allow_methods=["*"], allow_headers=["*"],
 )
 
+PASSWORD_SCHEME = "pbkdf2_sha256"
+PBKDF2_ITERATIONS = int(os.getenv("PBKDF2_ITERATIONS", "210000"))
+
+
+def hash_password(plain: str) -> str:
+    if plain is None:
+        raise ValueError("Password is required")
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ITERATIONS)
+    return f"{PASSWORD_SCHEME}${PBKDF2_ITERATIONS}${salt}${dk.hex()}"
+
+
+def verify_password(plain: str, stored: Optional[str]) -> bool:
+    if not stored:
+        return False
+    # New format: pbkdf2_sha256$iterations$salt$hashhex
+    if stored.startswith(f"{PASSWORD_SCHEME}$"):
+        try:
+            _, iters_s, salt, hash_hex = stored.split("$", 3)
+            iters = int(iters_s)
+            dk = hashlib.pbkdf2_hmac("sha256", plain.encode("utf-8"), salt.encode("utf-8"), iters)
+            return hmac.compare_digest(dk.hex(), hash_hex)
+        except Exception:
+            return False
+    # Legacy plaintext support (will be upgraded on login)
+    return secrets.compare_digest(stored, plain)
+
 def get_db():
+    if not DB_URL:
+        raise HTTPException(
+            status_code=500,
+            detail="DATABASE_URL is not set. Configure it in your Ubuntu environment/.env before starting the API.",
+        )
     return psycopg2.connect(DB_URL, cursor_factory=RealDictCursor)
 
 def now_str():
@@ -280,18 +316,32 @@ def login(payload: LoginPayload):
             FROM users WHERE username = %s AND is_active = true
         """, (payload.username,))
         user = cur.fetchone()
-        if user and user["password"] == payload.password:
+        if user and verify_password(payload.password, user.get("password")):
+            # Transparent upgrade: if legacy plaintext password, replace with hashed version.
+            stored = user.get("password") or ""
+            if stored and not stored.startswith(f"{PASSWORD_SCHEME}$"):
+                try:
+                    cur.execute(
+                        "UPDATE users SET password = %s WHERE id = %s;",
+                        (hash_password(payload.password), user["id"]),
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
             return {
                 "id": user["id"], "name": user["name"],
                 "username": user["username"], "role": user["role"],
                 "is_active": user["is_active"]
             }
-    except: pass
+    except:
+        pass
     finally:
         cur.close(); conn.close()
 
-    if payload.username == "admin" and payload.password == "admin123":
-        return {"id": 1, "name": "Administrator", "username": "admin", "role": "admin", "is_active": True}
+    # Optional dev-only backdoor (OFF by default)
+    if os.getenv("ALLOW_DEV_ADMIN", "false").lower() in ("1", "true", "yes"):
+        if payload.username == "admin" and payload.password == os.getenv("DEV_ADMIN_PASSWORD", "admin123"):
+            return {"id": 1, "name": "Administrator", "username": "admin", "role": "admin", "is_active": True}
     raise HTTPException(status_code=401, detail="Invalid credentials")
 
 
@@ -317,7 +367,7 @@ def create_user(user: UserCreate):
         cur.execute("""
             INSERT INTO users (name, username, password, role, is_active)
             VALUES (%s, %s, %s, %s, %s) RETURNING id;
-        """, (user.name, user.username, user.password, user.role, user.is_active))
+        """, (user.name, user.username, hash_password(user.password), user.role, user.is_active))
         new_id = cur.fetchone()["id"]
         conn.commit()
         return {"message": "User created", "id": new_id}
@@ -334,6 +384,8 @@ def update_user(user_id: int, user: UserUpdate):
         fields = {k: v for k, v in user.dict().items() if v is not None}
         if not fields:
             raise HTTPException(status_code=400, detail="No fields to update.")
+        if "password" in fields:
+            fields["password"] = hash_password(str(fields["password"]))
         set_clause = ", ".join(f"{k} = %s" for k in fields)
         cur.execute(f"UPDATE users SET {set_clause} WHERE id = %s;",
                     list(fields.values()) + [user_id])
@@ -597,11 +649,25 @@ def create_payment_voucher(voucher: PaymentVoucherCreate):
 def get_dashboard_stats():
     conn = get_db(); cur = conn.cursor()
     try:
-        # 1. Today's Sales & Profit (From Sales Table)
-        cur.execute("SELECT COALESCE(SUM(final_total), 0) FROM sales WHERE date = CURRENT_DATE AND status = 'Completed'")
+        # NOTE: `sales.date` is TEXT in schema. Use LIKE 'YYYY-MM-DD%' for "today".
+        today = datetime.now().strftime("%Y-%m-%d")
+        like_today = f"{today}%"
+
+        # 1. Today's Sales (From Sales Table)
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) FROM sales WHERE date = %s AND status = 'Completed'", (today_str,))
         today_sales = cur.fetchone()[0]
-        
-        cur.execute("SELECT COALESCE(SUM(profit), 0) FROM sales WHERE date = CURRENT_DATE AND status = 'Completed'")
+
+        # 1b. Today's Profit
+        # Schema does NOT have `sales.profit`. Compute it from sales_items (revenue - cost).
+        cur.execute(
+            """
+            SELECT COALESCE(SUM((si.unit_price - COALESCE(si.cost_price, 0)) * COALESCE(si.qty, 0)), 0) AS profit
+            FROM sales s
+            JOIN sales_items si ON si.sale_id = s.id
+            WHERE s.date LIKE %s AND s.status = 'Completed';
+            """,
+            (like_today,),
+        )
         today_profit = cur.fetchone()[0]
 
         # 2. REAL-TIME BALANCES FROM THE GENERAL LEDGER (The Secret Sauce)
@@ -635,7 +701,9 @@ def get_dashboard_stats():
         total_payable = cur.fetchone()[0]
 
         # 3. Alerts
-        cur.execute("SELECT COUNT(*) FROM products WHERE stock_quantity <= low_stock_threshold")
+        # Schema has `inventory(quantity, stock_qty)` not `products(stock_quantity, low_stock_threshold)`.
+        # Treat `stock_qty` as reorder threshold.
+        cur.execute("SELECT COUNT(*) FROM inventory WHERE COALESCE(quantity, 0) <= COALESCE(stock_qty, 0)")
         low_stock = cur.fetchone()[0]
 
         return {
@@ -671,6 +739,119 @@ def get_bank_balances():
     finally:
         cur.close(); conn.close()
 
+
+@app.post("/api/accounting/banks")
+def create_bank(bank: BankAccountCreate):
+    """
+    Frontend expectation (Flutter): POST /api/accounting/banks
+    Body: { account_code, bank_name, opening_balance }
+    Response: 200 + message
+    """
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # 1) Ensure GL account exists
+        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code = %s;", (bank.account_code,))
+        coa = cur.fetchone()
+        if not coa:
+            cur.execute(
+                """
+                INSERT INTO chart_of_accounts (account_code, account_name, account_type, description)
+                VALUES (%s, %s, 'Asset', 'Bank Account') RETURNING id;
+                """,
+                (bank.account_code, bank.bank_name),
+            )
+            coa_id = cur.fetchone()["id"]
+        else:
+            coa_id = coa["id"]
+
+        # 2) Create/update bank_accounts row (used by vendor payments flow)
+        cur.execute("SELECT id FROM bank_accounts WHERE account_code = %s;", (bank.account_code,))
+        existing = cur.fetchone()
+        if existing:
+            cur.execute(
+                """
+                UPDATE bank_accounts
+                SET bank_name = %s,
+                    account_number = %s,
+                    account_type = %s
+                WHERE id = %s;
+                """,
+                (bank.bank_name, bank.account_number, bank.account_type, existing["id"]),
+            )
+            bank_id = existing["id"]
+        else:
+            cur.execute(
+                """
+                INSERT INTO bank_accounts
+                    (account_code, bank_name, account_number, account_type, opening_balance, current_balance)
+                VALUES (%s, %s, %s, %s, %s, %s)
+                RETURNING id;
+                """,
+                (
+                    bank.account_code,
+                    bank.bank_name,
+                    bank.account_number,
+                    bank.account_type,
+                    bank.opening_balance,
+                    bank.opening_balance,
+                ),
+            )
+            bank_id = cur.fetchone()["id"]
+
+        # 3) If opening balance > 0, post opening balance journal so dashboard/banks are journal-driven
+        opening = int(bank.opening_balance or 0)
+        if opening != 0:
+            # prevent duplicates if user taps save twice
+            entry_no = f"OB-BANK-{bank.account_code}"
+            cur.execute("SELECT id FROM journal_entries WHERE entry_no = %s;", (entry_no,))
+            already = cur.fetchone()
+            if not already:
+                equity_acct = get_default_account(cur, "3999", "Opening Balance Equity", "Equity")
+                lines = [
+                    {"account_id": coa_id, "debit": opening},
+                    {"account_id": equity_acct, "credit": opening},
+                ]
+                post_journal_entry(
+                    cur,
+                    datetime.now().strftime("%Y-%m-%d"),
+                    f"Opening balance for {bank.bank_name}",
+                    "BankOpeningBalance",
+                    bank_id,
+                    lines,
+                )
+
+        conn.commit()
+        return {"message": "Bank created"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/api/accounting/accounts/{account_id}/ledger")
+def get_account_ledger(account_id: int):
+    """
+    Frontend expectation (Flutter): GET /api/accounting/accounts/{id}/ledger
+    Response: { data: [{date, entry_no, description, debit_amount, credit_amount}, ...] }
+    """
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            SELECT je.date, je.entry_no, jl.description, jl.debit_amount, jl.credit_amount
+            FROM journal_entry_lines jl
+            JOIN journal_entries je ON jl.journal_entry_id = je.id
+            WHERE jl.account_id = %s
+            ORDER BY je.date ASC, je.id ASC;
+            """,
+            (account_id,),
+        )
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
 
 # ─────────────────────────────────────────────────────────────────
 # INVENTORY
@@ -1272,63 +1453,6 @@ def record_supplier_payment(payment: SupplierPaymentCreate):
 
 
 # ─────────────────────────────────────────────────────────────────
-# EXPENSES (WIRED)
-# ─────────────────────────────────────────────────────────────────
-
-@app.get("/api/expenses")
-def get_expenses(from_date: str = None, to_date: str = None):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        if from_date and to_date:
-            cur.execute("SELECT * FROM expenses WHERE date >= %s AND date <= %s || ' 23:59:59' ORDER BY id DESC;", (from_date, to_date))
-        else:
-            cur.execute("SELECT * FROM expenses ORDER BY id DESC LIMIT 100;")
-        return {"data": cur.fetchall()}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-@app.post("/api/expenses")
-def add_expense(e: ExpenseCreate):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("INSERT INTO expenses (date, description, amount) VALUES (%s,%s,%s) RETURNING id;", (e.date, e.description, e.amount))
-        new_id = cur.fetchone()["id"]
-        
-        # --- ERP AUTO-JOURNAL FOR EXPENSES ---
-        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
-        exp_acct  = get_default_account(cur, '5000', 'General Expenses', 'Expense')
-        lines = [
-            {'account_id': exp_acct, 'debit': e.amount},
-            {'account_id': cash_acct, 'credit': e.amount}
-        ]
-        post_journal_entry(cur, e.date, f"Expense: {e.description}", "Expense", new_id, lines)
-        # -------------------------------------
-
-        conn.commit()
-        return {"message": "Expense added.", "id": new_id}
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-@app.delete("/api/expenses/{expense_id}")
-def delete_expense(expense_id: int):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("DELETE FROM expenses WHERE id = %s;", (expense_id,))
-        conn.commit()
-        return {"message": "Expense deleted."}
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-
-# ─────────────────────────────────────────────────────────────────
 # DAY CLOSE / SHIFT REPORT
 # ─────────────────────────────────────────────────────────────────
 
@@ -1520,38 +1644,6 @@ def create_account(acc: ChartOfAccountCreate):
     finally:
         cur.close(); conn.close()
 
-@app.get("/api/accounting/banks")
-def get_banks():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("SELECT * FROM bank_accounts ORDER BY bank_name;")
-        return {"data": cur.fetchall()}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-@app.post("/api/accounting/banks")
-def create_bank(bank: BankAccountCreate):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            INSERT INTO chart_of_accounts (account_code, account_name, account_type, description)
-            VALUES (%s, %s, 'Asset', 'Bank Account') RETURNING id;
-        """, (bank.account_code, bank.bank_name))
-        
-        cur.execute("""
-            INSERT INTO bank_accounts (account_code, bank_name, account_number, account_type, opening_balance, current_balance)
-            VALUES (%s, %s, %s, %s, %s, %s) RETURNING id;
-        """, (bank.account_code, bank.bank_name, bank.account_number, bank.account_type, bank.opening_balance, bank.opening_balance))
-        conn.commit()
-        return {"message": "Bank created"}
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
 @app.get("/api/accounting/journals")
 def get_journals():
     conn = get_db(); cur = conn.cursor()
@@ -1716,35 +1808,101 @@ def get_recent_expenses():
 def record_expense(data: dict):
     conn = get_db(); cur = conn.cursor()
     try:
-        amount = int(data['amount'])
-        date_str = data.get('date')
-        desc = data.get('description', 'Shop Expense')
-        
-        # 1. Create Journal Entry
-        entry_no = f"EXP-{int(time.time())}"
-        cur.execute("""
-            INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type)
-            VALUES (%s, %s, %s, %s, %s, 'expense') RETURNING id
-        """, (entry_no, date_str, desc, amount, amount))
-        je_id = cur.fetchone()['id']
-        
-        # 2. Debit Expense Account (Increases Expense)
-        cur.execute("""
-            INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount)
-            VALUES (%s, %s, %s, %s, 0)
-        """, (je_id, data['expense_account_id'], desc, amount))
-        
-        # 3. Credit Payment Account (Decreases Cash/Bank)
-        cur.execute("""
-            INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount)
-            VALUES (%s, %s, %s, 0, %s)
-        """, (je_id, data['payment_account_id'], desc, amount))
-        
+        # This endpoint is used by TWO frontend flows:
+        # 1) Reports tab (legacy): {date, description, amount} -> expenses table
+        # 2) Daily Expenses screen (ERP): {date, description, amount, expense_account_id, payment_account_id} -> journal
+        amount = int(data.get("amount") or 0)
+        date_str = data.get("date")
+        desc = data.get("description", "Shop Expense")
+
+        if amount <= 0:
+            raise HTTPException(status_code=422, detail="Invalid amount")
+        if not date_str:
+            raise HTTPException(status_code=422, detail="Missing date")
+
+        # ERP / journal-mode
+        if data.get("expense_account_id") and data.get("payment_account_id"):
+            entry_no = f"EXP-{int(time.time())}"
+            cur.execute(
+                """
+                INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type)
+                VALUES (%s, %s, %s, %s, %s, 'expense') RETURNING id
+                """,
+                (entry_no, date_str, desc, amount, amount),
+            )
+            je_id = cur.fetchone()["id"]
+
+            cur.execute(
+                """
+                INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount)
+                VALUES (%s, %s, %s, %s, 0)
+                """,
+                (je_id, data["expense_account_id"], desc, amount),
+            )
+            cur.execute(
+                """
+                INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount)
+                VALUES (%s, %s, %s, 0, %s)
+                """,
+                (je_id, data["payment_account_id"], desc, amount),
+            )
+
+            conn.commit()
+            return {"status": "success"}
+
+        # Legacy / simple-mode (reports screen)
+        cur.execute(
+            "INSERT INTO expenses (date, description, amount) VALUES (%s,%s,%s) RETURNING id;",
+            (date_str, desc, amount),
+        )
+        new_id = cur.fetchone()["id"]
         conn.commit()
-        return {"status": "success"}
+        return {"message": "Expense added.", "id": new_id}
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
-        return {"status": "error", "detail": str(e)}
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/api/expenses")
+def get_expenses(from_date: str = None, to_date: str = None):
+    """
+    Frontend expectation (Flutter Reports tab): GET /api/expenses?from_date=YYYY-MM-DD&to_date=YYYY-MM-DD
+    Response rows must include: id, date, description, amount
+    """
+    conn = get_db(); cur = conn.cursor()
+    try:
+        if from_date and to_date:
+            cur.execute(
+                "SELECT * FROM expenses WHERE date >= %s AND date <= %s || ' 23:59:59' ORDER BY id DESC;",
+                (from_date, to_date),
+            )
+        else:
+            cur.execute("SELECT * FROM expenses ORDER BY id DESC LIMIT 100;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.delete("/api/expenses/{expense_id}")
+def delete_expense(expense_id: int):
+    """
+    Frontend expectation (Flutter Reports tab): DELETE /api/expenses/{id}
+    """
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM expenses WHERE id = %s;", (expense_id,))
+        conn.commit()
+        return {"message": "Expense deleted."}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
         # ─────────────────────────────────────────────────────────────────
@@ -1787,397 +1945,5 @@ def record_internal_transfer(data: dict):
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import Optional, List, Dict, Any
-import psycopg2
-from psycopg2.extras import RealDictCursor
-import time
-import json
-import urllib.request
-
-app = FastAPI(title="Modern Foam ERP Backend")
-
-# Allow Flutter app to communicate with this API
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# ═══════════════════════════════════════════════════════════════
-# DATABASE CONNECTION
-# ═══════════════════════════════════════════════════════════════
-def get_db():
-    # ⚠️ UPDATE YOUR CREDENTIALS HERE IF NEEDED
-    return psycopg2.connect(
-        dbname="modernfoam", 
-        user="postgres", 
-        password="YOUR_PASSWORD_HERE", 
-        host="localhost",
-        cursor_factory=RealDictCursor
-    )
-
-# ═══════════════════════════════════════════════════════════════
-# 1. BULLETPROOF DASHBOARD
-# ═══════════════════════════════════════════════════════════════
-@app.get("/api/dashboard")
-def get_dashboard_stats():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        # Today's Sales & Profit 
-        cur.execute("SELECT COALESCE(SUM(final_total), 0) FROM sales WHERE date = CURRENT_DATE AND status = 'Completed'")
-        row = cur.fetchone(); today_sales = row['coalesce'] if row and 'coalesce' in row else (row[0] if row else 0)
-        
-        cur.execute("SELECT COALESCE(SUM(profit), 0) FROM sales WHERE date = CURRENT_DATE AND status = 'Completed'")
-        row = cur.fetchone(); today_profit = row['coalesce'] if row and 'coalesce' in row else (row[0] if row else 0)
-
-        # REAL-TIME BALANCES
-        cur.execute("""
-            SELECT COALESCE(SUM(jl.debit_amount - jl.credit_amount), 0)
-            FROM journal_entry_lines jl JOIN chart_of_accounts c ON jl.account_id = c.id WHERE c.account_code LIKE '10%%'
-        """)
-        row = cur.fetchone(); total_cash = row['coalesce'] if row and 'coalesce' in row else (row[0] if row else 0)
-
-        cur.execute("""
-            SELECT COALESCE(SUM(jl.debit_amount - jl.credit_amount), 0)
-            FROM journal_entry_lines jl JOIN chart_of_accounts c ON jl.account_id = c.id WHERE c.account_code LIKE '12%%'
-        """)
-        row = cur.fetchone(); total_receivable = row['coalesce'] if row and 'coalesce' in row else (row[0] if row else 0)
-
-        cur.execute("""
-            SELECT COALESCE(SUM(jl.credit_amount - jl.debit_amount), 0)
-            FROM journal_entry_lines jl JOIN chart_of_accounts c ON jl.account_id = c.id WHERE c.account_code LIKE '20%%'
-        """)
-        row = cur.fetchone(); total_payable = row['coalesce'] if row and 'coalesce' in row else (row[0] if row else 0)
-
-        # Safe Alert Check
-        try:
-            cur.execute("SELECT COUNT(*) FROM products WHERE stock_quantity <= 10")
-            row = cur.fetchone(); low_stock = row['count'] if row and 'count' in row else (row[0] if row else 0)
-        except:
-            conn.rollback()
-            low_stock = 0
-
-        return {
-            "today_sales": int(today_sales), "today_profit": int(today_profit),
-            "total_cash": int(total_cash), "total_receivable": int(total_receivable),
-            "total_payable": int(total_payable), "low_stock_count": int(low_stock)
-        }
-    except Exception as e:
-        print("DASHBOARD CRASH:", str(e))
-        return {"today_sales":0, "today_profit":0, "total_cash":0, "total_receivable":0, "total_payable":0, "low_stock_count":0}
-    finally:
-        cur.close(); conn.close()
-
-# ═══════════════════════════════════════════════════════════════
-# 2. CUSTOMERS & AR STATEMENTS
-# ═══════════════════════════════════════════════════════════════
-@app.get("/api/customers")
-def get_customers(has_balance: Optional[bool] = None):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        if has_balance:
-            cur.execute("""
-                SELECT c.*, COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount WHEN t.type IN ('payment', 'return') THEN -t.amount ELSE 0 END), 0) as balance
-                FROM customers c LEFT JOIN customer_transactions t ON c.id = t.customer_id
-                GROUP BY c.id HAVING COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount WHEN t.type IN ('payment', 'return') THEN -t.amount ELSE 0 END), 0) > 0
-                ORDER BY c.name;
-            """)
-        else:
-            cur.execute("""
-                SELECT c.*, COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount WHEN t.type IN ('payment', 'return') THEN -t.amount ELSE 0 END), 0) as balance
-                FROM customers c LEFT JOIN customer_transactions t ON c.id = t.customer_id
-                GROUP BY c.id ORDER BY c.name;
-            """)
-        return {"data": cur.fetchall()}
-    except Exception as e:
-        return {"data": []}
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/customers/{customer_id}/statement")
-def get_customer_statement(customer_id: int):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT je.date, je.entry_no, jl.description, jl.debit_amount, jl.credit_amount
-            FROM journal_entry_lines jl
-            JOIN journal_entries je ON jl.journal_entry_id = je.id
-            JOIN chart_of_accounts c ON jl.account_id = c.id
-            WHERE jl.customer_id = %s AND c.account_code LIKE '12%%'
-            ORDER BY je.date ASC, je.id ASC;
-        """, (customer_id,))
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-# ═══════════════════════════════════════════════════════════════
-# 3. VENDORS & AP STATEMENTS
-# ═══════════════════════════════════════════════════════════════
-@app.get("/api/vendors")
-def get_vendors():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT v.*, COALESCE(SUM(CASE WHEN t.transaction_type = 'bill' THEN t.amount WHEN t.transaction_type = 'payment' THEN -t.amount ELSE 0 END), 0) as balance
-            FROM vendors v LEFT JOIN vendor_transactions t ON v.id = t.vendor_id
-            GROUP BY v.id ORDER BY v.name;
-        """)
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/vendors/{vendor_id}/statement")
-def get_vendor_statement(vendor_id: int):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT je.date, je.entry_no, jl.description, jl.debit_amount, jl.credit_amount
-            FROM journal_entry_lines jl
-            JOIN journal_entries je ON jl.journal_entry_id = je.id
-            JOIN chart_of_accounts c ON jl.account_id = c.id
-            WHERE jl.vendor_id = %s AND c.account_code LIKE '20%%'
-            ORDER BY je.date ASC, je.id ASC;
-        """, (vendor_id,))
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-# ═══════════════════════════════════════════════════════════════
-# 4. DAILY EXPENSES
-# ═══════════════════════════════════════════════════════════════
-@app.get("/api/expenses/form-data")
-def get_expense_form_data():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("SELECT id, account_name, account_code FROM chart_of_accounts WHERE account_type = 'Expense' ORDER BY account_name")
-        expense_accounts = cur.fetchall()
-        cur.execute("SELECT id, account_name, account_code FROM chart_of_accounts WHERE account_type = 'Asset' AND (account_name ILIKE '%cash%' OR account_name ILIKE '%bank%') ORDER BY account_name")
-        payment_accounts = cur.fetchall()
-        return {"expense_accounts": expense_accounts, "payment_accounts": payment_accounts}
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/expenses/recent")
-def get_recent_expenses():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT je.date, je.entry_no, jl.description, jl.debit_amount as amount, c.account_name as category
-            FROM journal_entry_lines jl JOIN journal_entries je ON jl.journal_entry_id = je.id JOIN chart_of_accounts c ON jl.account_id = c.id
-            WHERE c.account_type = 'Expense' AND jl.debit_amount > 0 ORDER BY je.date DESC, je.id DESC LIMIT 50
-        """)
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-@app.post("/api/expenses")
-def record_expense(data: dict):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        amount = int(data['amount']); date_str = data.get('date'); desc = data.get('description', 'Shop Expense')
-        entry_no = f"EXP-{int(time.time())}"
-        
-        cur.execute("INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type) VALUES (%s, %s, %s, %s, %s, 'expense') RETURNING id", (entry_no, date_str, desc, amount, amount))
-        je_id = cur.fetchone()['id']
-        
-        cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount) VALUES (%s, %s, %s, %s, 0)", (je_id, data['expense_account_id'], desc, amount))
-        cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount) VALUES (%s, %s, %s, 0, %s)", (je_id, data['payment_account_id'], desc, amount))
-        
-        conn.commit()
-        return {"status": "success"}
-    except Exception as e:
-        conn.rollback()
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-# ═══════════════════════════════════════════════════════════════
-# 5. BANK TRANSFERS
-# ═══════════════════════════════════════════════════════════════
-@app.post("/api/accounting/transfer")
-def record_internal_transfer(data: dict):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        amount = int(data['amount'])
-        from_id = data['from_account_id'] 
-        to_id   = data['to_account_id']   
-        desc    = data.get('description', 'Internal Transfer')
-        date_str = data.get('date')
-        entry_no = f"TRF-{int(time.time())}"
-        
-        cur.execute("INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type) VALUES (%s, %s, %s, %s, %s, 'transfer') RETURNING id", (entry_no, date_str, desc, amount, amount))
-        je_id = cur.fetchone()['id']
-        
-        cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount) VALUES (%s, %s, %s, %s, 0)", (je_id, to_id, desc, amount))
-        cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount) VALUES (%s, %s, %s, 0, %s)", (je_id, from_id, desc, amount))
-        
-        conn.commit()
-        return {"status": "success"}
-    except Exception as e:
-        conn.rollback(); raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-# ═══════════════════════════════════════════════════════════════
-# 6. ACCOUNTING HUB (Banks, Ledgers, P&L)
-# ═══════════════════════════════════════════════════════════════
-@app.get("/api/accounting/banks")
-def get_bank_balances():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT c.id, c.account_name as bank_name, c.account_code, COALESCE(SUM(jl.debit_amount - jl.credit_amount), 0) as current_balance
-            FROM chart_of_accounts c LEFT JOIN journal_entry_lines jl ON c.id = jl.account_id
-            WHERE c.account_code LIKE '11%%' GROUP BY c.id, c.account_name, c.account_code ORDER BY c.account_name
-        """)
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/accounting/accounts/{account_id}/ledger")
-def get_account_ledger(account_id: int):
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT je.date, je.entry_no, jl.description, jl.debit_amount, jl.credit_amount
-            FROM journal_entry_lines jl JOIN journal_entries je ON jl.journal_entry_id = je.id
-            WHERE jl.account_id = %s ORDER BY je.date ASC, je.id ASC
-        """, (account_id,))
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/accounting/journals")
-def get_journals():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("SELECT * FROM journal_entries ORDER BY id DESC LIMIT 100")
-        journals = cur.fetchall()
-        for j in journals:
-            cur.execute("""
-                SELECT jl.*, c.account_name, c.account_code 
-                FROM journal_entry_lines jl JOIN chart_of_accounts c ON jl.account_id = c.id 
-                WHERE jl.journal_entry_id = %s
-            """, (j['id'],))
-            j['lines'] = cur.fetchall()
-        return {"data": journals}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/accounting/profit-loss")
-def get_profit_loss():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("""
-            SELECT c.account_code, c.account_name, c.account_type, COALESCE(SUM(jl.debit_amount), 0) as total_debit, COALESCE(SUM(jl.credit_amount), 0) as total_credit
-            FROM chart_of_accounts c LEFT JOIN journal_entry_lines jl ON c.id = jl.account_id
-            WHERE c.account_type IN ('Revenue', 'Expense') OR c.account_code LIKE '4%%' OR c.account_code LIKE '5%%'
-            GROUP BY c.id, c.account_code, c.account_name, c.account_type ORDER BY c.account_code
-        """)
-        return {"data": cur.fetchall()}
-    finally:
-        cur.close(); conn.close()
-
-# ═══════════════════════════════════════════════════════════════
-# 7. MIGRATION SCRIPTS
-# ═══════════════════════════════════════════════════════════════
-@app.get("/api/system/migrate-opening-balances")
-def migrate_opening_balances():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code LIKE '1200%%'")
-        ar_row = cur.fetchone()
-        if not ar_row:
-            cur.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type) VALUES ('1200', 'Accounts Receivable', 'Asset') RETURNING id")
-            ar_id = cur.fetchone()['id']
-        else: ar_id = ar_row['id']
-
-        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code LIKE '3999%%'")
-        eq_row = cur.fetchone()
-        if not eq_row:
-            cur.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type) VALUES ('3999', 'Opening Balance Equity', 'Equity') RETURNING id")
-            eq_id = cur.fetchone()['id']
-        else: eq_id = eq_row['id']
-
-        cur.execute("""
-            SELECT c.id, c.name, COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount WHEN t.type IN ('payment', 'return') THEN -t.amount ELSE 0 END), 0) as balance
-            FROM customers c LEFT JOIN customer_transactions t ON c.id = t.customer_id
-            GROUP BY c.id, c.name HAVING COALESCE(SUM(CASE WHEN t.type = 'sale' THEN t.amount WHEN t.type IN ('payment', 'return') THEN -t.amount ELSE 0 END), 0) > 0;
-        """)
-        customers = cur.fetchall()
-        
-        migrated_count = 0; log = []
-        for c in customers:
-            balance = int(c['balance'])
-            entry_no = f"OB-CUST-{c['id']}"
-            cur.execute("SELECT id FROM journal_entries WHERE entry_no = %s", (entry_no,))
-            if cur.fetchone(): continue
-                
-            cur.execute("INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type, reference_id) VALUES (%s, CURRENT_DATE, %s, %s, %s, 'migration', %s) RETURNING id", (entry_no, f"Opening Balance: {c['name']}", balance, balance, c['id']))
-            je_id = cur.fetchone()['id']
-            
-            cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, customer_id, description, debit_amount, credit_amount) VALUES (%s, %s, %s, 'Legacy System Balance Transfer', %s, 0)", (je_id, ar_id, c['id'], balance))
-            cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount) VALUES (%s, %s, 'Legacy System Balance Transfer', 0, %s)", (je_id, eq_id, balance))
-            migrated_count += 1
-
-        conn.commit()
-        return {"status": "success", "migrated_count": migrated_count}
-    except Exception as e:
-        conn.rollback(); return {"status": "error", "detail": str(e)}
-    finally:
-        cur.close(); conn.close()
-
-@app.get("/api/system/migrate-vendor-balances")
-def migrate_vendor_balances():
-    conn = get_db(); cur = conn.cursor()
-    try:
-        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code LIKE '2000%%'")
-        ap_row = cur.fetchone()
-        if not ap_row:
-            cur.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type) VALUES ('2000', 'Accounts Payable', 'Liability') RETURNING id")
-            ap_id = cur.fetchone()['id']
-        else: ap_id = ap_row['id']
-
-        cur.execute("SELECT id FROM chart_of_accounts WHERE account_code LIKE '3999%%'")
-        eq_row = cur.fetchone()
-        if not eq_row:
-            cur.execute("INSERT INTO chart_of_accounts (account_code, account_name, account_type) VALUES ('3999', 'Opening Balance Equity', 'Equity') RETURNING id")
-            eq_id = cur.fetchone()['id']
-        else: eq_id = eq_row['id']
-
-        cur.execute("""
-            SELECT v.id, v.name, COALESCE(SUM(CASE WHEN t.transaction_type = 'bill' THEN t.amount WHEN t.transaction_type = 'payment' THEN -t.amount ELSE 0 END), 0) as balance
-            FROM vendors v LEFT JOIN vendor_transactions t ON v.id = t.vendor_id
-            GROUP BY v.id, v.name HAVING COALESCE(SUM(CASE WHEN t.transaction_type = 'bill' THEN t.amount WHEN t.transaction_type = 'payment' THEN -t.amount ELSE 0 END), 0) > 0;
-        """)
-        vendors = cur.fetchall()
-        migrated_count = 0
-        
-        for v in vendors:
-            balance = int(v['balance'])
-            entry_no = f"OB-VEND-{v['id']}"
-            cur.execute("SELECT id FROM journal_entries WHERE entry_no = %s", (entry_no,))
-            if cur.fetchone(): continue
-                
-            cur.execute("INSERT INTO journal_entries (entry_no, date, description, total_debit, total_credit, reference_type, reference_id) VALUES (%s, CURRENT_DATE, %s, %s, %s, 'migration', %s) RETURNING id", (entry_no, f"Opening Balance: {v['name']}", balance, balance, v['id']))
-            je_id = cur.fetchone()['id']
-            
-            cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, vendor_id, description, debit_amount, credit_amount) VALUES (%s, %s, %s, 'Legacy AP Balance Transfer', 0, %s)", (je_id, ap_id, v['id'], balance))
-            cur.execute("INSERT INTO journal_entry_lines (journal_entry_id, account_id, description, debit_amount, credit_amount) VALUES (%s, %s, 'Legacy AP Balance Transfer', %s, 0)", (je_id, eq_id, balance))
-            migrated_count += 1
-
-        conn.commit()
-        return {"status": "success", "migrated_count": migrated_count}
-    except Exception as e:
-        conn.rollback(); return {"status": "error", "detail": str(e)}
     finally:
         cur.close(); conn.close()

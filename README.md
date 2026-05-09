@@ -1,13 +1,10 @@
-<<<<<<< HEAD
 # modern_foam_pos
 
-A new Flutter project.
+POS and inventory management for Modern Foam Center.
 
 ## Getting Started
 
-This project is a starting point for a Flutter application.
-
-A few resources to get you started if this is your first Flutter project:
+This is a Flutter application. If you’re new to Flutter, these resources can help:
 
 - [Learn Flutter](https://docs.flutter.dev/get-started/learn-flutter)
 - [Write your first Flutter app](https://docs.flutter.dev/get-started/codelab)
@@ -16,6 +13,3 @@ A few resources to get you started if this is your first Flutter project:
 For help getting started with Flutter development, view the
 [online documentation](https://docs.flutter.dev/), which offers tutorials,
 samples, guidance on mobile development, and a full API reference.
-=======
-# Modernfoam-pos
->>>>>>> bb67074191418f76117f5eb55999aa1c905f08e9

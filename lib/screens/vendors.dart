@@ -4,7 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 import '../utils.dart';
-import 'vendor_statement.dart'; // <-- Added the import here!
+import 'vendor_statement.dart';
 
 // ═══════════════════════════════════════════════════════════════
 // VENDORS SCREEN
@@ -157,7 +157,6 @@ class _VendorsScreenState extends State<VendorsScreen> {
                           ],
                         ),
                         const SizedBox(width: 8),
-                        // 🟢 HERE IS THE NEW STATEMENT BUTTON!
                         IconButton(
                           icon: const Icon(Icons.receipt_long, color: Colors.blueGrey),
                           tooltip: 'View Statement',
@@ -201,7 +200,7 @@ class VendorLedgerScreen extends StatefulWidget {
 
 class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
   List<dynamic> _transactions = [];
-  List<dynamic> _banks = [];
+  List<dynamic> _paymentAccounts = [];
   bool _loading = true;
 
   @override
@@ -213,13 +212,17 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
   Future<void> _fetch() async {
     setState(() => _loading = true);
     try {
-      final res = await http.get(Uri.parse('$kApiUrl/api/vendors/${widget.vendor['id']}/ledger'));
-      final bankRes = await http.get(Uri.parse('$kApiUrl/api/accounting/banks'));
-      
-      if (res.statusCode == 200 && mounted) {
+      final res = await http.get(
+        Uri.parse('$kApiUrl/api/vendors/${widget.vendor['id']}/ledger'),
+      );
+      final formRes = await http.get(
+        Uri.parse('$kApiUrl/api/expenses/form-data'),
+      );
+
+      if (res.statusCode == 200 && formRes.statusCode == 200 && mounted) {
         setState(() {
           _transactions = json.decode(res.body)['data'];
-          _banks = json.decode(bankRes.body)['data'];
+          _paymentAccounts = json.decode(formRes.body)['payment_accounts'];
         });
       }
     } catch (_) {
@@ -232,7 +235,7 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
   void _addTransaction(String type) {
     final amtCtrl = TextEditingController();
     final descCtrl = TextEditingController();
-    int? selectedBankId;
+    int? selectedAccountId;
 
     showModalBottomSheet(
       context: context,
@@ -252,7 +255,10 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                 type == 'bill'
                     ? 'Record Bill (Money you owe)'
                     : 'Record Payment (Money you paid)',
-                style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+                style: const TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                ),
               ),
               const SizedBox(height: 12),
               TextField(
@@ -271,22 +277,24 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                 ),
               ),
 
-              // ERP Bank Linkage for Payments
-              if (type == 'payment' && _banks.isNotEmpty) ...[
+              // ── PAY FROM DROPDOWN (Cash + Bank Accounts with Balances) ──
+              if (type == 'payment' && _paymentAccounts.isNotEmpty) ...[
                 const SizedBox(height: 10),
                 DropdownButtonFormField<int>(
-                  decoration: kField('Paid from Bank Account'),
-                  items: _banks.map((b) {
+                  decoration: kField('Pay From'),
+                  items: _paymentAccounts.map<DropdownMenuItem<int>>((acc) {
                     return DropdownMenuItem<int>(
-                      value: b['id'],
-                      child: Text('${b['bank_name']} (Bal: ${b['current_balance']})'),
+                      value: acc['id'],
+                      child: Text(
+                        '${acc['account_name']} (Bal: ${acc['balance']})',
+                      ),
                     );
                   }).toList(),
-                  onChanged: (v) => setS(() => selectedBankId = v),
+                  onChanged: (v) => setS(() => selectedAccountId = v),
                 ),
                 const SizedBox(height: 5),
                 const Text(
-                  '⚠️ Deducts money directly from the selected bank.',
+                  '⚠ Select the account to deduct money from.',
                   style: TextStyle(fontSize: 11, color: Colors.orange),
                 ),
               ],
@@ -294,27 +302,30 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
               const SizedBox(height: 16),
               greenBtn('Save Transaction', () async {
                 if (amtCtrl.text.isEmpty) return;
-                
+
                 final dt = DateTime.now();
-                final dateString = '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
-                
+                final dateString =
+                    '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+
                 await http.post(
-                  Uri.parse('$kApiUrl/api/vendors/${widget.vendor['id']}/transactions'),
+                  Uri.parse(
+                    '$kApiUrl/api/vendors/${widget.vendor['id']}/transactions',
+                  ),
                   headers: {'Content-Type': 'application/json'},
                   body: json.encode({
                     'date': dateString,
                     'transaction_type': type,
                     'amount': int.parse(amtCtrl.text),
                     'description': descCtrl.text,
-                    'bank_account_id': selectedBankId
+                    'bank_account_id': selectedAccountId,
                   }),
                 );
-                
+
                 if (ctx.mounted) {
                   Navigator.pop(ctx);
                   _fetch();
                 }
-              })
+              }),
             ],
           ),
         ),
@@ -337,18 +348,20 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                     itemBuilder: (_, i) {
                       final t = _transactions[i];
                       final isBill = t['transaction_type'] == 'bill';
-                      
+
                       return Card(
                         child: ListTile(
                           leading: CircleAvatar(
-                            backgroundColor: isBill ? Colors.red[50] : Colors.green[50],
+                            backgroundColor:
+                                isBill ? Colors.red[50] : Colors.green[50],
                             child: Icon(
                               isBill ? Icons.receipt : Icons.payments,
                               color: isBill ? Colors.red : Colors.green,
                             ),
                           ),
                           title: Text(
-                            t['description'] ?? (isBill ? 'Bill' : 'Payment'),
+                            t['description'] ??
+                                (isBill ? 'Bill' : 'Payment'),
                             style: const TextStyle(fontWeight: FontWeight.bold),
                           ),
                           subtitle: Text(t['date']),
@@ -357,7 +370,9 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                             crossAxisAlignment: CrossAxisAlignment.end,
                             children: [
                               Text(
-                                isBill ? '+ PKR ${t['amount']}' : '- PKR ${t['amount']}',
+                                isBill
+                                    ? '+ PKR ${t['amount']}'
+                                    : '- PKR ${t['amount']}',
                                 style: TextStyle(
                                   color: isBill ? Colors.red : Colors.green,
                                   fontWeight: FontWeight.bold,
@@ -377,8 +392,6 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                     },
                   ),
                 ),
-                
-                // Bottom Button Action Bar
                 Container(
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
@@ -396,14 +409,16 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                       children: [
                         Expanded(
                           child: ElevatedButton.icon(
-                            icon: const Icon(Icons.receipt, color: Colors.white),
+                            icon: const Icon(Icons.receipt,
+                                color: Colors.white),
                             label: const Text(
                               'Record Bill',
                               style: TextStyle(color: Colors.white),
                             ),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.red[700],
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              padding:
+                                  const EdgeInsets.symmetric(vertical: 12),
                             ),
                             onPressed: () => _addTransaction('bill'),
                           ),
@@ -411,14 +426,16 @@ class _VendorLedgerScreenState extends State<VendorLedgerScreen> {
                         const SizedBox(width: 10),
                         Expanded(
                           child: ElevatedButton.icon(
-                            icon: const Icon(Icons.payments, color: Colors.white),
+                            icon: const Icon(Icons.payments,
+                                color: Colors.white),
                             label: const Text(
                               'Record Payment',
                               style: TextStyle(color: Colors.white),
                             ),
                             style: ElevatedButton.styleFrom(
                               backgroundColor: Colors.green[700],
-                              padding: const EdgeInsets.symmetric(vertical: 12),
+                              padding:
+                                  const EdgeInsets.symmetric(vertical: 12),
                             ),
                             onPressed: () => _addTransaction('payment'),
                           ),
