@@ -14,6 +14,7 @@ import 'screens/payment_voucher.dart';
 import 'screens/accounting.dart';
 import 'screens/transfer_money.dart';
 import 'screens/expenses.dart'; // 🟢 Added Expenses Import!
+import 'screens/warehouses.dart';
 
 void main() async {
   // Required so we can use async before runApp
@@ -63,6 +64,13 @@ class _LoginScreenState extends State<LoginScreen> {
   bool _obscure  = true;
   bool _loading  = false;
 
+  @override
+  void dispose() {
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
   Future<void> _login() async {
     if (_userCtrl.text.isEmpty || _passCtrl.text.isEmpty) {
       showSnack(context, 'Please enter credentials.', color: Colors.red); return;
@@ -95,13 +103,7 @@ class _LoginScreenState extends State<LoginScreen> {
       debugPrint('API Login error: $e'); 
     }
 
-    // Fallback for hardcoded admin
-    if (_userCtrl.text.trim() == 'admin' && _passCtrl.text == 'admin123') {
-      await AppSession.save(1, 'admin', 'Administrator', 'admin');
-      if (mounted) Navigator.pushReplacementNamed(context, '/dashboard');
-    } else {
-      if (mounted) showSnack(context, 'Invalid credentials.', color: Colors.red);
-    }
+    if (mounted) showSnack(context, 'Invalid credentials.', color: Colors.red);
     
     if (mounted) setState(() => _loading = false);
   }
@@ -180,6 +182,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
       {'icon': Icons.money_off, 'label': 'Expenses', 'color': Colors.red, 'route': const ExpensesScreen(), 'always': true},
       {'icon': Icons.receipt_long, 'label': 'Payment Voucher', 'color': Colors.deepPurple, 'route': const PaymentVoucherScreen(), 'always': true},
       {'icon': Icons.inventory_2, 'label': 'Inventory', 'color': Colors.blue, 'route': const InventoryScreen(), 'always': false},
+      {'icon': Icons.warehouse, 'label': 'Warehouses', 'color': Colors.indigo, 'route': const WarehousesScreen(), 'always': false},
       {'icon': Icons.receipt, 'label': 'Purchase Orders', 'color': Colors.orange, 'route': const PurchaseOrdersScreen(), 'always': false},
       {'icon': Icons.account_balance, 'label': 'ERP & Accounts', 'color': Colors.brown, 'route': const AccountingHubScreen(), 'always': false},
       {'icon': Icons.bar_chart, 'label': 'Reports', 'color': Colors.teal, 'route': const ReportsMenuScreen(), 'always': false},

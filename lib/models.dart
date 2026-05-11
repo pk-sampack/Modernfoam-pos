@@ -1,5 +1,48 @@
 // lib/models.dart
 
+class Warehouse {
+  final int id;
+  final String name;
+  final String address;
+  final bool isActive;
+
+  Warehouse({required this.id, required this.name, this.address = '', this.isActive = true});
+
+  factory Warehouse.fromJson(Map<String, dynamic> j) => Warehouse(
+    id: j['id'] ?? 0,
+    name: j['name'] ?? '',
+    address: j['address'] ?? '',
+    isActive: j['is_active'] ?? true,
+  );
+}
+
+class StockLevel {
+  final int warehouseId;
+  final int productId;
+  final double quantity;
+  final String warehouseName;
+  final String productName;
+  final String sku;
+
+  StockLevel({
+    required this.warehouseId,
+    required this.productId,
+    required this.quantity,
+    required this.warehouseName,
+    required this.productName,
+    required this.sku,
+  });
+
+  factory StockLevel.fromJson(Map<String, dynamic> j) => StockLevel(
+    warehouseId: j['warehouse_id'] ?? 0,
+    productId: j['product_id'] ?? 0,
+    quantity: (j['quantity'] as num?)?.toDouble() ?? 0.0,
+    warehouseName: j['warehouse_name'] ?? '',
+    productName: j['product_name'] ?? '',
+    sku: j['sku'] ?? '',
+  );
+}
+
 class Product {
   final int id;
   final String sku;
@@ -8,6 +51,7 @@ class Product {
   final double quantity, stockQty;
   final bool allowDecimal;
   final String? barcode;
+  final double taxRate;
 
   Product({
     required this.id,
@@ -23,6 +67,7 @@ class Product {
     required this.stockQty,
     this.allowDecimal = false,
     this.barcode,
+    this.taxRate = 0,
   });
 
   factory Product.fromJson(Map<String, dynamic> j) => Product(
@@ -39,6 +84,7 @@ class Product {
         stockQty: _toDouble(j['stock_qty']),
         allowDecimal: j['allow_decimal'] ?? false,
         barcode: j['barcode'],
+        taxRate: _toDouble(j['tax_rate']),
       );
 
   static double _toDouble(dynamic val) {
@@ -49,10 +95,35 @@ class Product {
     return 0.0;
   }
 
+  String get title => [name, size].where((v) => v.trim().isNotEmpty).join(' ');
+
+  String get fullDescription {
+    final details = <String>[
+      if (sku.trim().isNotEmpty) 'SKU: $sku',
+      if (category.trim().isNotEmpty) 'Category: $category',
+      if (itemType.trim().isNotEmpty) 'Type: $itemType',
+      if (size.trim().isNotEmpty) 'Size: $size',
+      if (thickness.trim().isNotEmpty) 'Thickness: $thickness',
+    ];
+    return details.isEmpty ? title : '$title\n${details.join(' | ')}';
+  }
+
+  String get compactDescription {
+    final attrs = <String>[
+      if (sku.trim().isNotEmpty) sku,
+      if (category.trim().isNotEmpty) category,
+      if (itemType.trim().isNotEmpty) itemType,
+      if (size.trim().isNotEmpty) size,
+      if (thickness.trim().isNotEmpty) thickness,
+    ];
+    return attrs.isEmpty ? title : '$title (${attrs.join(' / ')})';
+  }
+
   String toCsvRow() {
     String esc(String s) => s.contains(',') ? '"$s"' : s;
     return '$id,${esc(sku)},${esc(name)},${esc(size)},${esc(thickness)},'
-        '${esc(itemType)},${esc(category)},$price,$costPrice,$quantity,$allowDecimal';
+        '${esc(itemType)},${esc(category)},$price,$costPrice,$quantity,'
+        '${esc(barcode ?? '')},$allowDecimal,$taxRate';
   }
 }
 
@@ -98,6 +169,7 @@ class Sale {
   final String date, customerPhone, status, paymentType;
   final int? customerId;
   final String? customerName;
+  final int taxAmount;
   final List<SaleItem> items;
 
   Sale(
@@ -112,7 +184,8 @@ class Sale {
       required this.items,
       this.paymentType = 'Cash',
       this.customerId,
-      this.customerName});
+      this.customerName,
+      this.taxAmount = 0});
 
   int get profit => items.fold(0, (s, i) => s + i.profit);
 
@@ -131,6 +204,7 @@ class Sale {
         paymentType: j['payment_type'] ?? 'Cash',
         customerId: j['customer_id'],
         customerName: j['customer_name'],
+        taxAmount: j['tax_amount'] ?? 0,
         items: (j['items'] as List<dynamic>? ?? [])
             .map((i) => SaleItem.fromJson(i))
             .toList(),
@@ -139,6 +213,7 @@ class Sale {
 
 class PurchaseOrder {
   final int id, totalCost, paidAmount;
+  final int? vendorId;
   final String date, supplier, details, status;
   final List<Map<String, dynamic>> items;
 
@@ -146,6 +221,7 @@ class PurchaseOrder {
       {required this.id,
       required this.date,
       required this.supplier,
+      this.vendorId,
       required this.details,
       required this.totalCost,
       required this.paidAmount,
@@ -158,6 +234,7 @@ class PurchaseOrder {
         id: j['id'] ?? 0,
         date: j['date'] ?? '',
         supplier: j['supplier'] ?? '',
+        vendorId: j['vendor_id'],
         details: j['details'] ?? '',
         totalCost: j['total_cost'] ?? 0,
         paidAmount: j['paid_amount'] ?? 0,
@@ -267,5 +344,66 @@ class SupplierPayment {
         notes: j['notes'] ?? '',
         amount: j['amount'] ?? 0,
         poId: j['po_id'] ?? 0,
+      );
+}
+
+class InventoryMovement {
+  final int id;
+  final String date, description, type;
+  final double qtyChange, balanceAfter;
+  final int? referenceId;
+
+  InventoryMovement({
+    required this.id,
+    required this.date,
+    required this.description,
+    required this.type,
+    required this.qtyChange,
+    required this.balanceAfter,
+    this.referenceId,
+  });
+
+  factory InventoryMovement.fromJson(Map<String, dynamic> j) =>
+      InventoryMovement(
+        id: j['id'] ?? 0,
+        date: j['date'] ?? '',
+        description: j['description'] ?? '',
+        type: j['type'] ?? '',
+        qtyChange: _toDouble(j['qty_change']),
+        balanceAfter: _toDouble(j['balance_after']),
+        referenceId: j['reference_id'],
+      );
+
+  static double _toDouble(dynamic val) {
+    if (val == null) return 0.0;
+    if (val is int) return val.toDouble();
+    if (val is double) return val;
+    if (val is String) return double.tryParse(val) ?? 0.0;
+    return 0.0;
+  }
+}
+
+class Vendor {
+  final int id, openingBalance, balance;
+  final String vendorCode, name, phone, address;
+
+  Vendor({
+    required this.id,
+    required this.vendorCode,
+    required this.name,
+    required this.phone,
+    required this.address,
+    required this.openingBalance,
+    required this.balance,
+  });
+
+  factory Vendor.fromJson(Map<String, dynamic> j) => Vendor(
+        id: j['id'] ?? 0,
+        vendorCode: j['vendor_code'] ?? '',
+        name: j['name'] ?? '',
+        phone: j['phone'] ?? '',
+        address: j['address'] ?? '',
+        openingBalance: j['opening_balance'] ?? 0,
+        balance: j['balance'] ?? 0,
       );
 }

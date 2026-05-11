@@ -73,7 +73,7 @@ class _ChartOfAccountsScreenState extends State<ChartOfAccountsScreen> {
         TextField(controller: nameCtrl, decoration: kField('Account Name (e.g. Cash in Hand)')),
         const SizedBox(height: 10),
         DropdownButtonFormField<String>(
-          value: type, decoration: kField('Account Type'),
+          initialValue: type, decoration: kField('Account Type'),
           items: ['Asset', 'Liability', 'Equity', 'Revenue', 'Expense'].map((t) => DropdownMenuItem(value: t, child: Text(t))).toList(),
           onChanged: (v) => setS(() => type = v!),
         ),
@@ -103,7 +103,7 @@ class _ChartOfAccountsScreenState extends State<ChartOfAccountsScreen> {
       itemBuilder: (_, i) {
         final a = _accounts[i];
         return Card(child: ListTile(
-          leading: CircleAvatar(backgroundColor: _typeColor(a['account_type']).withOpacity(0.1), child: Text(a['account_type'][0], style: TextStyle(color: _typeColor(a['account_type']), fontWeight: FontWeight.bold))),
+          leading: CircleAvatar(backgroundColor: _typeColor(a['account_type']).withValues(alpha: 0.1), child: Text(a['account_type'][0], style: TextStyle(color: _typeColor(a['account_type']), fontWeight: FontWeight.bold))),
           title: Text('${a['account_code']} - ${a['account_name']}', style: const TextStyle(fontWeight: FontWeight.bold)),
           subtitle: Text(a['account_type']),
         ));

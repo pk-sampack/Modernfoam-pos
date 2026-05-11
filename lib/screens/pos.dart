@@ -3,10 +3,13 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'dart:io';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:printing/printing.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 
 import '../models.dart';
 import '../utils.dart';
@@ -16,27 +19,43 @@ import 'customers.dart';
 // POS SCREEN
 // ═══════════════════════════════════════════════════════════════
 class POSScreen extends StatefulWidget {
-  const POSScreen({Key? key}) : super(key: key);
+  const POSScreen({super.key});
   @override
   State<POSScreen> createState() => _POSScreenState();
 }
 
 class _POSScreenState extends State<POSScreen> {
-  String _cat = 'All', _q = '';
+  String _cat = 'All', _type = 'All', _q = '';
   bool _loading = true;
   List<Product> _inventory = [];
+  List<Warehouse> _warehouses = [];
+  int _selectedWarehouseId = 1;
   final List<Map<String, dynamic>> _cart = [];
 
   @override
   void initState() {
     super.initState();
+    _fetchWarehouses();
     _fetch();
+  }
+
+  Future<void> _fetchWarehouses() async {
+    try {
+      final res = await http.get(Uri.parse('$kApiUrl/api/warehouses'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _warehouses = (json.decode(res.body)['data'] as List)
+              .map((j) => Warehouse.fromJson(j))
+              .toList();
+        });
+      }
+    } catch (_) {}
   }
 
   Future<void> _fetch() async {
     if (!mounted) return;
     try {
-      final res = await http.get(Uri.parse('$kApiUrl/api/inventory'));
+      final res = await http.get(Uri.parse('$kApiUrl/api/inventory?warehouse_id=$_selectedWarehouseId'));
       if (!mounted) return;
       if (res.statusCode == 200) {
         setState(() {
@@ -52,18 +71,33 @@ class _POSScreenState extends State<POSScreen> {
   }
 
   List<Product> get _filtered => _inventory.where((p) {
-        final mc = _cat == 'All' || p.itemType == _cat;
+        final mc = _cat == 'All' || p.category == _cat;
+        final mt = _type == 'All' || p.itemType == _type;
         final ms = p.name.toLowerCase().contains(_q.toLowerCase()) ||
+            p.sku.toLowerCase().contains(_q.toLowerCase()) ||
+            (p.barcode ?? '').toLowerCase().contains(_q.toLowerCase()) ||
+            p.category.toLowerCase().contains(_q.toLowerCase()) ||
+            p.itemType.toLowerCase().contains(_q.toLowerCase()) ||
             p.size.toLowerCase().contains(_q.toLowerCase()) ||
             p.thickness.toLowerCase().contains(_q.toLowerCase());
-        return mc && ms && p.quantity > 0;
+        return mc && mt && ms && p.quantity > 0;
       }).toList();
 
   List<String> get _cats => [
         'All',
-        ..._inventory.map((p) => p.itemType).toSet()
+        ..._inventory.map((p) => p.category).toSet()
           ..removeWhere((c) => c.isEmpty)
       ];
+
+  List<String> get _types {
+    final source = _cat == 'All'
+        ? _inventory
+        : _inventory.where((p) => p.category == _cat);
+    return [
+      'All',
+      ...source.map((p) => p.itemType).toSet()..removeWhere((c) => c.isEmpty)
+    ];
+  }
 
   void _add(Product p) {
     _showQtyDialog(p);
@@ -191,8 +225,9 @@ class _POSScreenState extends State<POSScreen> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading)
+    if (_loading) {
       return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
     final list = _filtered;
     return Scaffold(
       appBar: AppBar(title: const Text('POS — New Sale'), actions: [
@@ -202,6 +237,31 @@ class _POSScreenState extends State<POSScreen> {
             label: Text('${_cart.length}',
                 style: const TextStyle(color: Colors.white)),
             onPressed: _showCart,
+          ),
+        if (_warehouses.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            child: DropdownButton<int>(
+              value: _selectedWarehouseId,
+              dropdownColor: Colors.indigo[800],
+              style: const TextStyle(color: Colors.white, fontSize: 13),
+              underline: const SizedBox(),
+              items: _warehouses
+                  .map((w) => DropdownMenuItem(
+                        value: w.id,
+                        child: Text(w.name),
+                      ))
+                  .toList(),
+              onChanged: (v) {
+                if (v != null) {
+                  setState(() {
+                    _selectedWarehouseId = v;
+                    _loading = true;
+                  });
+                  _fetch();
+                }
+              },
+            ),
           ),
         IconButton(
           icon: const Icon(Icons.assignment_return, color: Colors.white),
@@ -240,7 +300,31 @@ class _POSScreenState extends State<POSScreen> {
                         labelStyle: TextStyle(
                             color: sel ? Colors.white : Colors.black87,
                             fontWeight: FontWeight.w600),
-                        onSelected: (_) => setState(() => _cat = c)));
+                        onSelected: (_) => setState(() {
+                              _cat = c;
+                              _type = 'All';
+                            })));
+              },
+            )),
+        SizedBox(
+            height: 42,
+            child: ListView.builder(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              itemCount: _types.length,
+              itemBuilder: (_, i) {
+                final t = _types[i];
+                final sel = _type == t;
+                return Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                        label: Text(t),
+                        selected: sel,
+                        selectedColor: Colors.indigo,
+                        labelStyle: TextStyle(
+                            color: sel ? Colors.white : Colors.black87,
+                            fontWeight: FontWeight.w600),
+                        onSelected: (_) => setState(() => _type = t)));
               },
             )),
         const SizedBox(height: 6),
@@ -282,6 +366,13 @@ class _POSScreenState extends State<POSScreen> {
                                             maxLines: 2,
                                             overflow: TextOverflow.ellipsis),
                                         const SizedBox(height: 2),
+                                        Text(p.sku,
+                                            style: TextStyle(
+                                                color: Colors.grey[500],
+                                                fontSize: 9),
+                                            textAlign: TextAlign.center,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis),
                                         Text(
                                             [p.size, p.thickness]
                                                 .where((s) => s.isNotEmpty)
@@ -569,8 +660,9 @@ class _POSScreenState extends State<POSScreen> {
         builder: (_) => CheckoutSheet(
               cart: _cart,
               apiUrl: kApiUrl,
-              onSuccess: (saleId, items, finalTotal, discAmt, carriage,
-                  customer, payType) {
+              warehouseId: _selectedWarehouseId,
+              onSuccess: (saleId, items, finalTotal, discAmt, taxAmt, carriage,
+                  paidAmount, changeDue, customer, payType) {
                 setState(() => _cart.clear());
                 _fetch();
                 Navigator.push(
@@ -579,12 +671,15 @@ class _POSScreenState extends State<POSScreen> {
                         builder: (_) => ReceiptScreen(
                               saleId: saleId,
                               cartItems: items,
-                              grandTotal: finalTotal,
-                              discountAmount: discAmt,
-                              carriageCharge: carriage,
-                              customer: customer,
-                              paymentType: payType,
-                            )));
+                               grandTotal: finalTotal,
+                               discountAmount: discAmt,
+                               carriageCharge: carriage,
+                               paidAmount: paidAmount,
+                               changeDue: changeDue,
+                               customer: customer,
+                               paymentType: payType,
+                               taxAmount: taxAmt,
+                             )));
               },
             ));
   }
@@ -597,14 +692,15 @@ class CheckoutSheet extends StatefulWidget {
   final List<Map<String, dynamic>> cart;
   final String apiUrl;
   final Function(
-          int, List<Map<String, dynamic>>, int, int, int, Customer?, String)
+          int, List<Map<String, dynamic>>, int, int, int, int, int, int, Customer?, String)
       onSuccess;
+  final int warehouseId;
   const CheckoutSheet(
-      {Key? key,
+      {super.key,
       required this.cart,
       required this.apiUrl,
-      required this.onSuccess})
-      : super(key: key);
+      required this.onSuccess,
+      this.warehouseId = 1});
   @override
   State<CheckoutSheet> createState() => _CheckoutSheetState();
 }
@@ -645,9 +741,10 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
             _priceCtrlMap[p.id]!.text = '${p.price}';
             _priceCtrlMap[p.id]!.selection =
                 TextSelection.collapsed(offset: '${p.price}'.length);
-            if (mounted)
+            if (mounted) {
               showSnack(context, 'Price cannot be below PKR ${p.price}',
                   color: Colors.orange);
+            }
           } else {
             setState(() => _priceOverrides[p.id] = raw);
           }
@@ -662,12 +759,26 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
     _carriageCtrl.dispose();
     _paidCtrl.dispose();
     _walkInPhoneCtrl.dispose();
-    for (final c in _priceCtrlMap.values) c.dispose();
-    for (final fn in _priceFocusMap.values) fn.dispose();
+    for (final c in _priceCtrlMap.values) {
+      c.dispose();
+    }
+    for (final fn in _priceFocusMap.values) {
+      fn.dispose();
+    }
     super.dispose();
   }
 
   int effectivePrice(Product p) => _priceOverrides[p.id] ?? p.price;
+
+  List<Map<String, dynamic>> _cartSnapshot() => widget.cart.map((c) {
+        final p = c['product'] as Product;
+        return {
+          'product': p,
+          'qty': c['qty'],
+          'unit_price': effectivePrice(p),
+          'product_desc': p.fullDescription,
+        };
+      }).toList();
 
   int get _subtotal => widget.cart.fold(0, (s, i) {
         final p = i['product'] as Product;
@@ -683,7 +794,17 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
   }
 
   int get _carriage => int.tryParse(_carriageCtrl.text) ?? 0;
-  int get _final => _subtotal - _discAmt + _carriage;
+  int get _taxAmt {
+    double tax = 0;
+    for (final c in widget.cart) {
+      final p = c['product'] as Product;
+      final q = c['qty'] as double;
+      final ep = effectivePrice(p);
+      tax += (ep * q * (p.taxRate) / 100.0);
+    }
+    return tax.round();
+  }
+  int get _final => _subtotal - _discAmt + _carriage + _taxAmt;
   int get _paid => int.tryParse(_paidCtrl.text) ?? 0;
   int get _change => (_paid - _final).clamp(0, 9999999);
 
@@ -727,6 +848,7 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
         'carriage_charge': _carriage,
         'payment_method': _payMethod,
         'payment_type': _payMethod,
+        'warehouse_id': widget.warehouseId,
         'paid_amount': _payMethod == 'Credit' ? 0 : _paid,
         'cart_items': widget.cart.map((c) {
           final p = c['product'] as Product;
@@ -734,11 +856,12 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
           final ep = effectivePrice(p);
           return {
             'product_id': p.id,
-            'product_desc': '${p.name} ${p.size}',
+            'product_desc': p.fullDescription,
             'unit_price': ep,
             'cost_price': p.costPrice,
             'qty': q,
-            'subtotal': (ep * q).round()
+            'subtotal': (ep * q).round(),
+            'tax_rate': p.taxRate
           };
         }).toList(),
       };
@@ -747,25 +870,51 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
           body: json.encode(payload));
       if (res.statusCode == 200) {
         final d = json.decode(res.body);
-        final purchasedItems = List<Map<String, dynamic>>.from(widget.cart);
+        final purchasedItems = _cartSnapshot();
         if (mounted) {
           Navigator.pop(context);
           widget.onSuccess(
-              d['sale_id'],
+              (d['sale_id'] as num).toInt(),
               purchasedItems,
-              d['final_total'],
-              d['discount_amount'],
-              d['carriage_charge'],
-              _customer,
-              _payMethod);
+               (d['final_total'] as num).toInt(),
+               (d['discount_amount'] as num).toInt(),
+               (d['tax_amount'] as num).toInt(),
+               (d['carriage_charge'] as num).toInt(),
+               _payMethod == 'Credit' ? 0 : _paid,
+               _payMethod == 'Credit' ? 0 : _change,
+               _customer,
+               _payMethod);
         }
-      } else
+      } else {
         throw Exception(res.body);
+      }
     } catch (e) {
       if (mounted) showSnack(context, 'Failed: $e', color: Colors.red);
     } finally {
       if (mounted) setState(() => _processing = false);
     }
+  }
+
+  void _openEstimate() {
+    final estimateNo = 'EST-${DateTime.now().millisecondsSinceEpoch}';
+    Navigator.pop(context);
+    Navigator.push(
+        context,
+        MaterialPageRoute(
+            builder: (_) => ReceiptScreen(
+                  saleId: 0,
+                  cartItems: _cartSnapshot(),
+                  grandTotal: _final,
+                  discountAmount: _discAmt,
+                  taxAmount: _taxAmt,
+                  carriageCharge: _carriage,
+                  paidAmount: 0,
+                  changeDue: 0,
+                  customer: _customer,
+                  paymentType: 'Estimate',
+                  isEstimate: true,
+                  estimateNo: estimateNo,
+                )));
   }
 
   @override
@@ -893,7 +1042,13 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
                             border: OutlineInputBorder(
                                 borderRadius: BorderRadius.circular(8)),
                           ),
-                          onChanged: (_) => setState(() {}),
+                          onChanged: (v) {
+                            final raw = int.tryParse(v);
+                            if (raw != null && raw >= p.price) {
+                              _priceOverrides[p.id] = raw;
+                            }
+                            setState(() {});
+                          },
                         )),
                     const SizedBox(width: 8),
                     SizedBox(
@@ -1045,6 +1200,8 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
                   _row('Subtotal', 'PKR $_subtotal', Colors.black87),
                   if (_discAmt > 0)
                     _row('Discount', '- PKR $_discAmt', Colors.orange[700]!),
+                  if (_taxAmt > 0)
+                    _row('Sales Tax', '+ PKR $_taxAmt', Colors.deepPurple[700]!),
                   if (_carriage > 0)
                     _row('Carriage', '+ PKR $_carriage', Colors.blue[700]!),
                   const Divider(height: 14),
@@ -1052,6 +1209,22 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
                       bold: true, size: 18),
                 ])),
             const SizedBox(height: 16),
+            if (!_processing) ...[
+              SizedBox(
+                  width: double.infinity,
+                  child: OutlinedButton.icon(
+                    icon: const Icon(Icons.request_quote),
+                    label: const Text('Create Estimate / Quotation'),
+                    style: OutlinedButton.styleFrom(
+                        foregroundColor: Colors.blue[800],
+                        side: BorderSide(color: Colors.blue[700]!),
+                        padding: const EdgeInsets.symmetric(vertical: 14),
+                        shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(10))),
+                    onPressed: _openEstimate,
+                  )),
+              const SizedBox(height: 10),
+            ],
             _processing
                 ? const Center(child: CircularProgressIndicator())
                 : greenBtn(
@@ -1120,25 +1293,60 @@ class _CheckoutSheetState extends State<CheckoutSheet> {
 // ═══════════════════════════════════════════════════════════════
 class ReceiptScreen extends StatelessWidget {
   final int saleId, grandTotal, discountAmount, carriageCharge;
+  final int paidAmount, changeDue;
   final List<Map<String, dynamic>> cartItems;
   final Customer? customer;
   final String paymentType;
+  final bool isEstimate;
+  final int taxAmount;
+  final String? estimateNo;
 
   const ReceiptScreen(
-      {Key? key,
+      {super.key,
       required this.saleId,
       required this.cartItems,
       required this.grandTotal,
       required this.discountAmount,
       required this.carriageCharge,
+      this.paidAmount = 0,
+      this.changeDue = 0,
       this.customer,
-      this.paymentType = 'Cash'})
-      : super(key: key);
+      this.paymentType = 'Cash',
+      this.isEstimate = false,
+      this.taxAmount = 0,
+      this.estimateNo});
+
+  String get _docName => isEstimate ? 'Estimate' : 'Receipt';
+  String get _docNo => isEstimate ? (estimateNo ?? 'EST') : '$saleId';
+  String get _invoiceFileName =>
+      '${_docName}_${_docNo.replaceAll(RegExp(r"[^A-Za-z0-9_-]+"), "_")}.pdf';
+  int get _balanceDue => paymentType == 'Credit' ? grandTotal : 0;
+
+  int _unitPrice(Map<String, dynamic> item) =>
+      ((item['unit_price'] as num?)?.toInt()) ??
+      (item['product'] as Product).price;
+
+  String _itemTitle(Map<String, dynamic> item) {
+    final desc = item['product_desc'] as String?;
+    if (desc != null && desc.trim().isNotEmpty) {
+      return desc.split('\n').first;
+    }
+    return (item['product'] as Product).title;
+  }
+
+  String _itemDetails(Map<String, dynamic> item) {
+    final desc = item['product_desc'] as String?;
+    if (desc != null && desc.trim().isNotEmpty) {
+      final parts = desc.split('\n');
+      return parts.length > 1 ? parts.skip(1).join(' | ') : '';
+    }
+    final parts = (item['product'] as Product).fullDescription.split('\n');
+    return parts.length > 1 ? parts.skip(1).join(' | ') : '';
+  }
 
   int get _sub => cartItems.fold(
       0,
-      (s, i) =>
-          s + ((i['product'] as Product).price * (i['qty'] as double)).round());
+      (s, i) => s + (_unitPrice(i) * (i['qty'] as double)).round());
 
   String get _ds {
     final d = DateTime.now();
@@ -1179,17 +1387,26 @@ class ReceiptScreen extends StatelessWidget {
     final buf = StringBuffer()
       ..writeln('🛒 *MODERN FOAM CENTER*')
       ..writeln('📅 $_ds')
-      ..writeln('🧾 Receipt #: $saleId')
+      ..writeln('🧾 $_docName #: $_docNo')
       ..writeln('─────────────────────');
+    if (customer != null) {
+      buf
+        ..writeln('Customer: ${customer!.name}')
+        ..writeln('Phone: ${customer!.phone}');
+    }
     for (final c in cartItems) {
       final p = c['product'] as Product;
       final q = c['qty'] as double;
+      final unitPrice = _unitPrice(c);
+      final details = _itemDetails(c);
       final qtyDisplay =
           p.allowDecimal ? q.toStringAsFixed(2) : q.toStringAsFixed(0);
-      buf
-        ..writeln('${p.name} ${p.size}')
-        ..writeln(
-            '  ${qtyDisplay}x PKR ${p.price}  =  PKR ${(p.price * q).round()}');
+      buf.writeln(_itemTitle(c));
+      if (details.isNotEmpty) {
+        buf.writeln('  $details');
+      }
+      buf.writeln(
+          '  ${qtyDisplay}x PKR $unitPrice  =  PKR ${(unitPrice * q).round()}');
     }
     buf.writeln('─────────────────────');
     if (discountAmount > 0) buf.writeln('🏷 Discount:  - PKR $discountAmount');
@@ -1197,9 +1414,14 @@ class ReceiptScreen extends StatelessWidget {
     if (paymentType == 'Credit') {
       buf.writeln('💳 Credit Sale (balance added to account)');
     }
+    if (isEstimate) {
+      buf.writeln('Estimate only - stock and accounts are not affected.');
+    }
+    if (taxAmount > 0) buf.writeln('Tax: PKR $taxAmount');
+    if (carriageCharge > 0) buf.writeln('Carriage: PKR $carriageCharge');
     buf
       ..writeln('💰 *TOTAL: PKR $grandTotal*')
-      ..writeln('Thank you! 🙏')
+      ..writeln(isEstimate ? 'Thank you.' : 'Thank you! 🙏')
       ..writeln('')
       ..writeln('📋 *DISCLAIMER:*')
       ..writeln('Warranty is limited to manufacturing defects only.')
@@ -1209,8 +1431,17 @@ class ReceiptScreen extends StatelessWidget {
           'To claim warranty, the original purchase receipt and warranty card must be presented.');
 
     final enc = Uri.encodeComponent(buf.toString());
-    final app = Uri.parse('whatsapp://send?text=$enc');
-    final web = Uri.parse('https://wa.me/?text=$enc');
+    
+    // Clean phone number (remove non-digits, add country code if missing)
+    String phone = customer?.phone.replaceAll(RegExp(r'\D'), '') ?? '';
+    if (phone.isNotEmpty && !phone.startsWith('92') && phone.length == 10) {
+      phone = '92$phone';
+    } else if (phone.isNotEmpty && phone.startsWith('0') && phone.length == 11) {
+      phone = '92${phone.substring(1)}';
+    }
+
+    final app = Uri.parse('whatsapp://send?phone=$phone&text=$enc');
+    final web = Uri.parse('https://wa.me/$phone?text=$enc');
 
     if (await canLaunchUrl(app)) {
       await launchUrl(app);
@@ -1221,7 +1452,175 @@ class ReceiptScreen extends StatelessWidget {
     }
   }
 
-  Future<void> _print() async {
+  pw.Document _buildSharePdf() {
+    final doc = pw.Document();
+    doc.addPage(pw.MultiPage(
+      pageFormat: PdfPageFormat.a4,
+      margin: const pw.EdgeInsets.all(28),
+      build: (_) => [
+        pw.Row(
+          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+          crossAxisAlignment: pw.CrossAxisAlignment.start,
+          children: [
+            pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.start,
+              children: [
+                pw.Text('MODERN FOAM CENTER',
+                    style: pw.TextStyle(
+                        fontSize: 20, fontWeight: pw.FontWeight.bold)),
+                pw.Text('Point of Sale Invoice',
+                    style: const pw.TextStyle(fontSize: 10)),
+              ],
+            ),
+            pw.Column(
+              crossAxisAlignment: pw.CrossAxisAlignment.end,
+              children: [
+                pw.Text(_docName.toUpperCase(),
+                    style: pw.TextStyle(
+                        fontSize: 18, fontWeight: pw.FontWeight.bold)),
+                pw.Text('No: $_docNo'),
+                pw.Text('Date: $_ds'),
+              ],
+            ),
+          ],
+        ),
+        pw.SizedBox(height: 18),
+        pw.Container(
+          padding: const pw.EdgeInsets.all(10),
+          decoration: pw.BoxDecoration(
+              border: pw.Border.all(color: PdfColors.grey400, width: 0.5)),
+          child: pw.Row(
+            crossAxisAlignment: pw.CrossAxisAlignment.start,
+            children: [
+              pw.Expanded(
+                  child: pw.Column(
+                      crossAxisAlignment: pw.CrossAxisAlignment.start,
+                      children: [
+                    pw.Text('Customer',
+                        style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
+                    pw.Text(customer?.name ?? 'Walk-in Customer'),
+                    if ((customer?.phone ?? '').trim().isNotEmpty)
+                      pw.Text('Phone: ${customer!.phone}'),
+                    if ((customer?.address ?? '').trim().isNotEmpty)
+                      pw.Text('Address: ${customer!.address}'),
+                  ])),
+              pw.Expanded(
+                  child: pw.Column(
+                      crossAxisAlignment: pw.CrossAxisAlignment.start,
+                      children: [
+                    pw.Text('Payment',
+                        style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
+                    pw.Text('Method: $paymentType'),
+                    if (!isEstimate && paymentType != 'Credit')
+                      pw.Text('Paid: PKR $paidAmount'),
+                    if (!isEstimate && paymentType != 'Credit')
+                      pw.Text('Change: PKR $changeDue'),
+                    if (_balanceDue > 0)
+                      pw.Text('Balance Due: PKR $_balanceDue'),
+                  ])),
+            ],
+          ),
+        ),
+        pw.SizedBox(height: 16),
+        pw.TableHelper.fromTextArray(
+          headers: ['SKU', 'Description', 'Qty', 'Rate', 'Amount'],
+          data: cartItems.map((c) {
+            final p = c['product'] as Product;
+            final q = c['qty'] as double;
+            final unitPrice = _unitPrice(c);
+            final qtyDisplay =
+                p.allowDecimal ? q.toStringAsFixed(2) : q.toStringAsFixed(0);
+            final details = _itemDetails(c);
+            return [
+              p.sku,
+              details.isEmpty ? _itemTitle(c) : '${_itemTitle(c)}\n$details',
+              qtyDisplay,
+              'PKR $unitPrice',
+              'PKR ${(unitPrice * q).round()}',
+            ];
+          }).toList(),
+          border: pw.TableBorder.all(color: PdfColors.grey300, width: 0.5),
+          headerDecoration: const pw.BoxDecoration(color: PdfColors.grey200),
+          headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold),
+          cellStyle: const pw.TextStyle(fontSize: 9),
+          cellAlignment: pw.Alignment.centerLeft,
+        ),
+        pw.SizedBox(height: 14),
+        pw.Align(
+          alignment: pw.Alignment.centerRight,
+          child: pw.SizedBox(
+            width: 220,
+            child: pw.Column(children: [
+              _pdfTotalRow('Subtotal', 'PKR $_sub'),
+              if (discountAmount > 0)
+                _pdfTotalRow('Discount', '- PKR $discountAmount'),
+              if (taxAmount > 0)
+                _pdfTotalRow('Sales Tax', '+ PKR $taxAmount'),
+              if (carriageCharge > 0)
+                _pdfTotalRow('Carriage', '+ PKR $carriageCharge'),
+              pw.Divider(),
+              _pdfTotalRow('Grand Total', 'PKR $grandTotal', bold: true),
+            ]),
+          ),
+        ),
+        if (isEstimate) ...[
+          pw.SizedBox(height: 10),
+          pw.Text('Estimate only - stock and accounts are not affected.',
+              style: pw.TextStyle(fontWeight: pw.FontWeight.bold)),
+        ],
+        pw.Spacer(),
+        pw.Divider(),
+        pw.Text(
+            'Warranty is limited to manufacturing defects only. The manufacturing company is solely responsible for all warranty claims. To claim warranty, the original purchase receipt and warranty card must be presented.',
+            style: const pw.TextStyle(fontSize: 8)),
+      ],
+    ));
+    return doc;
+  }
+
+  pw.Widget _pdfTotalRow(String label, String value, {bool bold = false}) =>
+      pw.Padding(
+        padding: const pw.EdgeInsets.symmetric(vertical: 2),
+        child: pw.Row(
+          mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+          children: [
+            pw.Text(label,
+                style: pw.TextStyle(
+                    fontWeight:
+                        bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
+            pw.Text(value,
+                style: pw.TextStyle(
+                    fontWeight:
+                        bold ? pw.FontWeight.bold : pw.FontWeight.normal)),
+          ],
+        ),
+      );
+
+  Future<void> _sharePdf(BuildContext ctx) async {
+    try {
+      final bytes = await _buildSharePdf().save();
+      final dir = await getTemporaryDirectory();
+      final file = File('${dir.path}/$_invoiceFileName');
+      await file.writeAsBytes(bytes, flush: true);
+      await SharePlus.instance.share(ShareParams(
+        files: [XFile(file.path, mimeType: 'application/pdf')],
+        text: 'Modern Foam Center $_docName #$_docNo',
+        subject: 'Modern Foam Center $_docName #$_docNo',
+      ));
+    } catch (e) {
+      if (ctx.mounted) {
+        showSnack(ctx, 'Could not share PDF: $e', color: Colors.red);
+      }
+    }
+  }
+
+  Future<void> _printA4() async {
+    final doc = _buildSharePdf();
+    await Printing.layoutPdf(
+        onLayout: (_) async => doc.save(), name: '${_docName}_${_docNo}_A4');
+  }
+
+  Future<void> _printThermal() async {
     final doc = pw.Document();
     doc.addPage(pw.Page(
       pageFormat: PdfPageFormat.roll80,
@@ -1236,24 +1635,46 @@ class ReceiptScreen extends StatelessWidget {
           pw.Center(
               child: pw.Text(_ds, style: const pw.TextStyle(fontSize: 10))),
           pw.Center(
-              child: pw.Text('Receipt #: $saleId',
+              child: pw.Text('$_docName #: $_docNo',
                   style: const pw.TextStyle(fontSize: 10))),
+          if (customer != null) ...[
+            pw.SizedBox(height: 4),
+            pw.Text('Customer: ${customer!.name}',
+                style: pw.TextStyle(
+                    fontSize: 10, fontWeight: pw.FontWeight.bold)),
+            if (customer!.phone.trim().isNotEmpty)
+              pw.Text('Phone: ${customer!.phone}',
+                  style: const pw.TextStyle(fontSize: 9)),
+          ],
           pw.Divider(thickness: 1),
           ...cartItems.map((c) {
             final p = c['product'] as Product;
             final q = c['qty'] as double;
+            final unitPrice = _unitPrice(c);
+            final details = _itemDetails(c);
             final qtyDisplay =
                 p.allowDecimal ? q.toStringAsFixed(2) : q.toStringAsFixed(0);
-            return pw.Row(
-              mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
-              children: [
-                pw.Expanded(
-                    child: pw.Text('${qtyDisplay}x ${p.name} ${p.size}',
-                        style: const pw.TextStyle(fontSize: 11))),
-                pw.Text('PKR ${(p.price * q).round()}',
-                    style: pw.TextStyle(
-                        fontSize: 11, fontWeight: pw.FontWeight.bold)),
-              ],
+            return pw.Padding(
+              padding: const pw.EdgeInsets.only(bottom: 4),
+              child: pw.Column(
+                  crossAxisAlignment: pw.CrossAxisAlignment.start,
+                  children: [
+                    pw.Text(_itemTitle(c),
+                        style: pw.TextStyle(
+                            fontSize: 11, fontWeight: pw.FontWeight.bold)),
+                    if (details.isNotEmpty)
+                      pw.Text(details, style: const pw.TextStyle(fontSize: 8)),
+                    pw.Row(
+                        mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                        children: [
+                          pw.Text('${qtyDisplay}x PKR $unitPrice',
+                              style: const pw.TextStyle(fontSize: 10)),
+                          pw.Text('PKR ${(unitPrice * q).round()}',
+                              style: pw.TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: pw.FontWeight.bold)),
+                        ]),
+                  ]),
             );
           }),
           pw.Divider(thickness: 1),
@@ -1265,6 +1686,14 @@ class ReceiptScreen extends StatelessWidget {
                   pw.Text('- PKR $discountAmount',
                       style: const pw.TextStyle(fontSize: 11)),
                 ]),
+           if (taxAmount > 0)
+            pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('Sales Tax', style: const pw.TextStyle(fontSize: 11)),
+                  pw.Text('+ PKR $taxAmount',
+                      style: const pw.TextStyle(fontSize: 11)),
+                ]),
           if (carriageCharge > 0)
             pw.Row(
                 mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
@@ -1272,6 +1701,22 @@ class ReceiptScreen extends StatelessWidget {
                   pw.Text('Carriage (Outsourced)',
                       style: const pw.TextStyle(fontSize: 11)),
                   pw.Text('+ PKR $carriageCharge',
+                      style: const pw.TextStyle(fontSize: 11)),
+                ]),
+          if (!isEstimate && paymentType != 'Credit')
+            pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('Paid', style: const pw.TextStyle(fontSize: 11)),
+                  pw.Text('PKR $paidAmount',
+                      style: const pw.TextStyle(fontSize: 11)),
+                ]),
+          if (!isEstimate && paymentType != 'Credit' && changeDue > 0)
+            pw.Row(
+                mainAxisAlignment: pw.MainAxisAlignment.spaceBetween,
+                children: [
+                  pw.Text('Change', style: const pw.TextStyle(fontSize: 11)),
+                  pw.Text('PKR $changeDue',
                       style: const pw.TextStyle(fontSize: 11)),
                 ]),
           pw.Divider(thickness: 1),
@@ -1287,6 +1732,13 @@ class ReceiptScreen extends StatelessWidget {
               ]),
           if (paymentType == 'Credit')
             pw.Text('** Credit Sale **',
+                style: const pw.TextStyle(fontSize: 10)),
+          if (_balanceDue > 0)
+            pw.Text('Balance Due: PKR $_balanceDue',
+                style: pw.TextStyle(
+                    fontSize: 10, fontWeight: pw.FontWeight.bold)),
+          if (isEstimate)
+            pw.Text('** Estimate only - stock and accounts are not affected **',
                 style: const pw.TextStyle(fontSize: 10)),
           pw.SizedBox(height: 10),
           pw.Container(
@@ -1311,13 +1763,16 @@ class ReceiptScreen extends StatelessWidget {
           ),
           pw.SizedBox(height: 10),
           pw.Center(
-              child: pw.Text('Thank you for your purchase!',
+              child: pw.Text(
+                  isEstimate
+                      ? 'Estimate prepared for customer.'
+                      : 'Thank you for your purchase!',
                   style: const pw.TextStyle(fontSize: 10))),
         ],
       ),
     ));
     await Printing.layoutPdf(
-        onLayout: (_) async => doc.save(), name: 'Receipt_$saleId');
+        onLayout: (_) async => doc.save(), name: '${_docName}_${_docNo}_Thermal');
   }
 
   Widget _rr(String l, String v, Color c,
@@ -1341,7 +1796,8 @@ class ReceiptScreen extends StatelessWidget {
   Widget build(BuildContext ctx) => Scaffold(
         backgroundColor: Colors.grey[200],
         appBar: AppBar(
-            title: const Text('Transaction Complete'),
+            title:
+                Text(isEstimate ? 'Estimate / Quotation' : 'Transaction Complete'),
             automaticallyImplyLeading: false),
         body: SingleChildScrollView(
           child: Center(
@@ -1361,11 +1817,16 @@ class ReceiptScreen extends StatelessWidget {
               ),
               child: Column(mainAxisSize: MainAxisSize.min, children: [
                 Icon(
-                    paymentType == 'Credit'
-                        ? Icons.credit_score
-                        : Icons.check_circle,
-                    color:
-                        paymentType == 'Credit' ? Colors.orange : Colors.green,
+                    isEstimate
+                        ? Icons.request_quote
+                        : paymentType == 'Credit'
+                            ? Icons.credit_score
+                            : Icons.check_circle,
+                    color: isEstimate
+                        ? Colors.blue[700]
+                        : paymentType == 'Credit'
+                            ? Colors.orange
+                            : Colors.green,
                     size: 60),
                 const SizedBox(height: 10),
                 const Text('MODERN FOAM CENTER',
@@ -1375,7 +1836,7 @@ class ReceiptScreen extends StatelessWidget {
                         letterSpacing: 1.5)),
                 Text(_ds,
                     style: TextStyle(color: Colors.grey[600], fontSize: 13)),
-                Text('Receipt #: $saleId',
+                Text('$_docName #: $_docNo',
                     style: const TextStyle(fontWeight: FontWeight.bold)),
                 if (customer != null) ...[
                   const SizedBox(height: 4),
@@ -1405,6 +1866,19 @@ class ReceiptScreen extends StatelessWidget {
                             TextStyle(color: Colors.orange[800], fontSize: 12)),
                   ),
                 ],
+                if (isEstimate) ...[
+                  const SizedBox(height: 4),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                    decoration: BoxDecoration(
+                        color: Colors.blue[50],
+                        borderRadius: BorderRadius.circular(6)),
+                    child: Text('Estimate only - stock not reduced',
+                        style:
+                            TextStyle(color: Colors.blue[800], fontSize: 12)),
+                  ),
+                ],
                 const Padding(
                     padding: EdgeInsets.symmetric(vertical: 14),
                     child: Divider(thickness: 2)),
@@ -1415,20 +1889,38 @@ class ReceiptScreen extends StatelessWidget {
                   itemBuilder: (_, i) {
                     final p = cartItems[i]['product'] as Product;
                     final q = cartItems[i]['qty'] as double;
+                    final unitPrice = _unitPrice(cartItems[i]);
+                    final details = _itemDetails(cartItems[i]);
                     final qtyDisplay = p.allowDecimal
                         ? q.toStringAsFixed(2)
                         : q.toStringAsFixed(0);
                     return Padding(
-                      padding: const EdgeInsets.only(bottom: 7),
-                      child: Row(children: [
-                        Text('${qtyDisplay}x ',
-                            style:
-                                const TextStyle(fontWeight: FontWeight.bold)),
-                        Expanded(child: Text('${p.name} ${p.size}')),
-                        Text('PKR ${(p.price * q).round()}',
-                            style:
-                                const TextStyle(fontWeight: FontWeight.bold)),
-                      ]),
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(_itemTitle(cartItems[i]),
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.bold)),
+                            if (details.isNotEmpty)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: Text(details,
+                                    style: TextStyle(
+                                        color: Colors.grey[600],
+                                        fontSize: 11)),
+                              ),
+                            const SizedBox(height: 3),
+                            Row(children: [
+                              Text('$qtyDisplay x PKR $unitPrice',
+                                  style: TextStyle(
+                                      color: Colors.grey[700], fontSize: 12)),
+                              const Spacer(),
+                              Text('PKR ${(unitPrice * q).round()}',
+                                  style: const TextStyle(
+                                      fontWeight: FontWeight.bold)),
+                            ]),
+                          ]),
                     );
                   },
                 ),
@@ -1438,9 +1930,17 @@ class ReceiptScreen extends StatelessWidget {
                 _rr('Subtotal', 'PKR $_sub', Colors.black87),
                 if (discountAmount > 0)
                   _rr('Discount', '- PKR $discountAmount', Colors.orange[700]!),
+                if (taxAmount > 0)
+                  _rr('Sales Tax', '+ PKR $taxAmount', Colors.deepPurple[700]!),
                 if (carriageCharge > 0)
                   _rr('Carriage (Outsourced)', '+ PKR $carriageCharge',
                       Colors.blue[700]!),
+                if (!isEstimate && paymentType != 'Credit')
+                  _rr('Paid', 'PKR $paidAmount', Colors.black87),
+                if (!isEstimate && paymentType != 'Credit' && changeDue > 0)
+                  _rr('Change', 'PKR $changeDue', Colors.blue[700]!),
+                if (_balanceDue > 0)
+                  _rr('Balance Due', 'PKR $_balanceDue', Colors.red[700]!),
                 const Divider(height: 14),
                 _rr('GRAND TOTAL', 'PKR $grandTotal', kGreen,
                     bold: true, sz: 18),
@@ -1463,16 +1963,46 @@ class ReceiptScreen extends StatelessWidget {
                 SizedBox(
                     width: double.infinity,
                     child: ElevatedButton.icon(
-                      icon: const Icon(Icons.print, color: Colors.white),
-                      label: const Text('Print Hard Copy',
+                      icon: const Icon(Icons.picture_as_pdf, color: Colors.white),
+                      label: const Text('Share PDF Invoice',
                           style: TextStyle(color: Colors.white, fontSize: 15)),
                       style: ElevatedButton.styleFrom(
-                          backgroundColor: Colors.blue[700],
+                          backgroundColor: Colors.red[700],
                           padding: const EdgeInsets.symmetric(vertical: 14),
                           shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(10))),
-                      onPressed: _print,
+                      onPressed: () => _sharePdf(ctx),
                     )),
+                const SizedBox(height: 10),
+                Row(children: [
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      icon: const Icon(Icons.print, color: Colors.white, size: 18),
+                      label: const Text('Thermal (80mm)',
+                          style: TextStyle(color: Colors.white, fontSize: 13)),
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.blue[700],
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10))),
+                      onPressed: _printThermal,
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: ElevatedButton.icon(
+                      icon: const Icon(Icons.description, color: Colors.white, size: 18),
+                      label: const Text('Invoice (A4)',
+                          style: TextStyle(color: Colors.white, fontSize: 13)),
+                      style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.blue[800],
+                          padding: const EdgeInsets.symmetric(vertical: 12),
+                          shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10))),
+                      onPressed: _printA4,
+                    ),
+                  ),
+                ]),
                 const SizedBox(height: 10),
                 SizedBox(
                     width: double.infinity,
@@ -1499,7 +2029,7 @@ class ReceiptScreen extends StatelessWidget {
 // SALE RETURN SCREEN
 // ═══════════════════════════════════════════════════════════════
 class SaleReturnScreen extends StatefulWidget {
-  const SaleReturnScreen({Key? key}) : super(key: key);
+  const SaleReturnScreen({super.key});
   @override
   State<SaleReturnScreen> createState() => _SaleReturnScreenState();
 }
@@ -1509,6 +2039,27 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
   bool _searching = false, _processing = false;
   Sale? _sale;
   Map<int, double> _returnQty = {};
+  List<Warehouse> _warehouses = [];
+  int _selectedWarehouseId = 1;
+
+  @override
+  void initState() {
+    super.initState();
+    _fetchWarehouses();
+  }
+
+  Future<void> _fetchWarehouses() async {
+    try {
+      final res = await http.get(Uri.parse('$kApiUrl/api/warehouses'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _warehouses = (json.decode(res.body)['data'] as List)
+              .map((j) => Warehouse.fromJson(j))
+              .toList();
+        });
+      }
+    } catch (_) {}
+  }
 
   Future<void> _search() async {
     final id = _idCtrl.text.trim();
@@ -1520,20 +2071,27 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
     });
     try {
       final res = await http.get(Uri.parse('$kApiUrl/api/sales/$id'));
+      if (!mounted) return;
       if (res.statusCode == 200) {
         final s = Sale.fromJson(
             json.decode(res.body)['data'] ?? json.decode(res.body));
         setState(() {
           _sale = s;
-          for (final i in s.items.where((x) => x.qty > 0))
+          for (final i in s.items.where((x) => x.qty > 0)) {
             _returnQty[i.productId] = 0;
+          }
         });
-      } else
+      } else {
         showSnack(context, 'Sale #$id not found.', color: Colors.red);
+      }
     } catch (_) {
-      showSnack(context, 'Connection error.', color: Colors.red);
+      if (mounted) {
+        showSnack(context, 'Connection error.', color: Colors.red);
+      }
     } finally {
-      setState(() => _searching = false);
+      if (mounted) {
+        setState(() => _searching = false);
+      }
     }
   }
 
@@ -1571,11 +2129,13 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
                 })
             .toList(),
         'created_by': AppSession.userId,
+        'warehouse_id': _selectedWarehouseId,
       };
       final res = await http.post(Uri.parse('$kApiUrl/api/sales/return'),
           headers: {'Content-Type': 'application/json'},
           body: json.encode(payload));
-      if (res.statusCode == 200 && mounted) {
+      if (!mounted) return;
+      if (res.statusCode == 200) {
         final data = json.decode(res.body);
         showDialog(
           context: context,
@@ -1634,12 +2194,16 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
         try {
           errorMsg = json.decode(res.body)['detail'] ?? errorMsg;
         } catch (_) {}
-        if (mounted) showSnack(context, errorMsg, color: Colors.red);
+        showSnack(context, errorMsg, color: Colors.red);
       }
     } catch (e) {
-      if (mounted) showSnack(context, 'Error: $e', color: Colors.red);
+      if (mounted) {
+        showSnack(context, 'Error: $e', color: Colors.red);
+      }
     } finally {
-      if (mounted) setState(() => _processing = false);
+      if (mounted) {
+        setState(() => _processing = false);
+      }
     }
   }
 
@@ -1714,6 +2278,29 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
                                     Text(_sale!.date,
                                         style:
                                             TextStyle(color: Colors.grey[600])),
+                                    const Divider(),
+                                    Row(
+                                      children: [
+                                        const Text('Return to Warehouse: ', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                                        const SizedBox(width: 8),
+                                        DropdownButton<int>(
+                                          value: _selectedWarehouseId,
+                                          style: const TextStyle(color: Colors.indigo, fontSize: 13, fontWeight: FontWeight.bold),
+                                          underline: const SizedBox(),
+                                          items: _warehouses
+                                              .map((w) => DropdownMenuItem(
+                                                    value: w.id,
+                                                    child: Text(w.name),
+                                                  ))
+                                              .toList(),
+                                          onChanged: (v) {
+                                            if (v != null) {
+                                              setState(() => _selectedWarehouseId = v);
+                                            }
+                                          },
+                                        ),
+                                      ],
+                                    ),
                                     if (_sale!.discountAmount > 0) ...[
                                       const SizedBox(height: 6),
                                       Container(
@@ -1776,7 +2363,7 @@ class _SaleReturnScreenState extends State<SaleReturnScreen> {
                                         width: 32,
                                         alignment: Alignment.center,
                                         child: Text(
-                                            '${rQty.toStringAsFixed(0)}',
+                                            rQty.toStringAsFixed(0),
                                             style: TextStyle(
                                                 fontSize: 16,
                                                 fontWeight: FontWeight.bold,

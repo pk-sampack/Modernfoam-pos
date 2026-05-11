@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:printing/printing.dart';
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
@@ -75,7 +76,7 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
     if (ok != true) return;
     
     try {
-      final res = await http.delete(Uri.parse('$kApiUrl/api/purchase-orders/${po.id}'));
+      final res = await http.delete(Uri.parse('$kApiUrl/api/purchase-orders/${po.id}?user_id=${AppSession.userId}'));
       if (res.statusCode == 200 && mounted) {
         showSnack(context, 'Purchase order deleted.');
         _fetch();
@@ -99,7 +100,7 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
     for (final po in _pos) {
       doc.addPage(pw.Page(
         pageFormat: PdfPageFormat.a4,
-        margin: pw.EdgeInsets.all(20), // Removed const
+        margin: const pw.EdgeInsets.all(20),
         build: (pw.Context context) {
           return pw.Column(
             crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -142,14 +143,13 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
               pw.SizedBox(height: 15),
               pw.Text('Items:', style: pw.TextStyle(fontSize: 14, fontWeight: pw.FontWeight.bold)),
               pw.SizedBox(height: 5),
-              pw.Table.fromTextArray(
+              pw.TableHelper.fromTextArray(
                 headers: ['Item', 'Qty', 'Cost', 'Total'],
                 data: po.items.map((item) => [
                   item['item_desc']?.toString() ?? '',
                   item['qty_ordered']?.toString() ?? '0',
                   'PKR ${item['cost_price']}',
-                  // Safely parsing numeric values
-                  'PKR ${((item['qty_ordered'] as num?)?.toInt() ?? 0) * ((item['cost_price'] as num?)?.toInt() ?? 0)}',
+                  'PKR ${((item['qty_ordered'] as num?)?.toDouble() ?? 0) * ((item['cost_price'] as num?)?.toInt() ?? 0)}',
                 ]).toList(),
                 border: pw.TableBorder.all(color: PdfColors.grey400),
                 headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold),
@@ -191,7 +191,7 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
     
     doc.addPage(pw.Page(
       pageFormat: PdfPageFormat.a4,
-      margin: pw.EdgeInsets.all(20), // Removed const
+      margin: const pw.EdgeInsets.all(20),
       build: (pw.Context context) {
         return pw.Column(
           crossAxisAlignment: pw.CrossAxisAlignment.start,
@@ -232,25 +232,24 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
               pw.Text(po.details),
             ],
             pw.SizedBox(height: 20),
-            pw.Table.fromTextArray(
+            pw.TableHelper.fromTextArray(
               headers: ['#', 'Item Description', 'Qty', 'Unit Cost', 'Total'],
               data: po.items.asMap().entries.map((e) => [
                 '${e.key + 1}',
                 e.value['item_desc']?.toString() ?? '',
                 e.value['qty_ordered']?.toString() ?? '0',
                 'PKR ${e.value['cost_price']}',
-                // Safely parsing numeric values
-                'PKR ${((e.value['qty_ordered'] as num?)?.toInt() ?? 0) * ((e.value['cost_price'] as num?)?.toInt() ?? 0)}',
+                'PKR ${((e.value['qty_ordered'] as num?)?.toDouble() ?? 0) * ((e.value['cost_price'] as num?)?.toInt() ?? 0)}',
               ]).toList(),
               border: pw.TableBorder.all(color: PdfColors.grey400),
               headerStyle: pw.TextStyle(fontWeight: pw.FontWeight.bold, fontSize: 11),
               cellStyle: pw.TextStyle(fontSize: 10),
               columnWidths: {
-                0: pw.FixedColumnWidth(30), // Removed const
-                1: pw.FlexColumnWidth(),    // Removed const
-                2: pw.FixedColumnWidth(50), // Removed const
-                3: pw.FixedColumnWidth(70), // Removed const
-                4: pw.FixedColumnWidth(70), // Removed const
+                0: const pw.FixedColumnWidth(30),
+                1: const pw.FlexColumnWidth(),
+                2: const pw.FixedColumnWidth(50),
+                3: const pw.FixedColumnWidth(70),
+                4: const pw.FixedColumnWidth(70),
               },
             ),
             pw.SizedBox(height: 20),
@@ -306,6 +305,33 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
         name: 'PO_${po.id}_${po.supplier}.pdf');
   }
 
+  Future<void> _exportPOToWhatsApp(BuildContext ctx, PurchaseOrder po) async {
+    final buf = StringBuffer()
+      ..writeln('📦 *PURCHASE ORDER #${po.id}*')
+      ..writeln('📅 ${po.date}')
+      ..writeln('🏢 Supplier: ${po.supplier}')
+      ..writeln('─────────────────────');
+    for (final item in po.items) {
+      buf.writeln('${item['qty_ordered']}x ${item['item_desc']}');
+      buf.writeln('  Unit Cost: PKR ${item['cost_price']}');
+    }
+    buf.writeln('─────────────────────');
+    buf.writeln('💰 *TOTAL COST: PKR ${po.totalCost}*');
+    if (po.details.isNotEmpty) {
+      buf.writeln('📝 Notes: ${po.details}');
+    }
+    buf.writeln('\nGenerated by Modern Foam Center');
+
+    final enc = Uri.encodeComponent(buf.toString());
+    // We can use a universal WhatsApp link
+    final web = Uri.parse('https://wa.me/?text=$enc');
+    if (await canLaunchUrl(web)) {
+      await launchUrl(web, mode: LaunchMode.externalApplication);
+    } else if (ctx.mounted) {
+      showSnack(ctx, 'WhatsApp not found.', color: Colors.red);
+    }
+  }
+
   Color _statusColor(String s) =>
       s == 'Completed' ? Colors.green : s == 'Partial' ? Colors.orange : s == 'Paid' ? Colors.blue : Colors.blue;
 
@@ -359,12 +385,17 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
                                   style: TextStyle(color: AppColors.grey600, fontSize: 12)),
                             ])),
                             Container(padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-                              decoration: BoxDecoration(color: _statusColor(po.status).withValues(alpha: 0.1), borderRadius: BorderRadius.circular(8)),
+                              decoration: BoxDecoration(color: _statusColor(po.status).withOpacity(0.1), borderRadius: BorderRadius.circular(8)),
                               child: Text(po.status, style: TextStyle(color: _statusColor(po.status), fontWeight: FontWeight.bold, fontSize: 12))),
                             IconButton(
                               icon: const Icon(Icons.picture_as_pdf, color: Colors.red, size: 20),
                               tooltip: 'Export PO as PDF',
                               onPressed: () => _exportSinglePOToPdf(po),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.send, color: Color(0xFF25D366), size: 20),
+                              tooltip: 'Send PO via WhatsApp',
+                              onPressed: () => _exportPOToWhatsApp(context, po),
                             ),
                             if (canDelete) ...[
                               IconButton(
@@ -387,7 +418,7 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                               )),
-                              Text('PKR ${((item['qty_ordered'] as num?)?.toInt() ?? 0) * ((item['cost_price'] as num?)?.toInt() ?? 0)}',
+                              Text('PKR ${((item['qty_ordered'] as num?)?.toDouble() ?? 0) * ((item['cost_price'] as num?)?.toInt() ?? 0)}',
                                   style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                             ]),
                           )),
@@ -405,7 +436,7 @@ class _PurchaseOrdersScreenState extends State<PurchaseOrdersScreen> {
                                 label: const Text('Edit PO'),
                                 style: OutlinedButton.styleFrom(
                                   foregroundColor: AppColors.blue700,
-                                  side: BorderSide(color: AppColors.blue300),
+                                  side: const BorderSide(color: AppColors.blue300),
                                   padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
                                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                                 ),
@@ -500,10 +531,10 @@ class _ProductPickerSheetState extends State<_ProductPickerSheet> {
       ])),
     if (_filtered.isEmpty)
       Expanded(child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-        Icon(Icons.search_off, size: 56, color: AppColors.grey300),
+        const Icon(Icons.search_off, size: 56, color: AppColors.grey300),
         const SizedBox(height: 10),
         Text(_q.isEmpty ? 'No products in inventory.' : 'No results for "$_q"',
-            style: TextStyle(color: AppColors.grey500)),
+            style: const TextStyle(color: AppColors.grey500)),
         if (widget.forPO) ...[
           const SizedBox(height: 16),
           ElevatedButton.icon(
@@ -594,13 +625,20 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
   final _supplierCtrl = TextEditingController();
   final _detailsCtrl  = TextEditingController();
   List<Product>              _inventory = [];
+  List<Vendor>               _vendors   = [];
+  Vendor?                    _selectedVendor;
   final List<Map<String, dynamic>> _poItems   = [];
   bool _saving = false;
+  bool _fetchingVendors = true;
 
   final Map<int, TextEditingController> _qtyCtrlMap  = {};
   final Map<int, TextEditingController> _costCtrlMap = {};
 
-  @override void initState() { super.initState(); _fetchInventory(); }
+  @override void initState() { 
+    super.initState(); 
+    _fetchInventory(); 
+    _fetchVendors();
+  }
 
   @override
   void dispose() {
@@ -621,6 +659,21 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
     } catch (_) {}
   }
 
+  Future<void> _fetchVendors() async {
+    try {
+      final res = await http.get(Uri.parse('$kApiUrl/api/vendors'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _vendors = (json.decode(res.body)['data'] as List)
+              .map((j) => Vendor.fromJson(j)).toList();
+          _fetchingVendors = false;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _fetchingVendors = false);
+    }
+  }
+
   Future<void> _openPicker() async {
     final result = await showModalBottomSheet<Map<String, dynamic>>(
       context: context,
@@ -633,6 +686,7 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
       ),
     );
     if (result == null) return;
+    if (!mounted) return;
 
     final selected = result['product'] as Product;
     final pickedQty = result['qty'] as int;
@@ -643,23 +697,25 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
     }
 
     await _fetchInventory();
+    if (!mounted) return;
 
     setState(() {
-      _poItems.add({'product': selected, 'qty': pickedQty, 'cost': selected.costPrice});
+      _poItems.add({'product': selected, 'qty': pickedQty.toDouble(), 'cost': selected.costPrice});
       _qtyCtrlMap[selected.id]  = TextEditingController(text: '$pickedQty');
       _costCtrlMap[selected.id] = TextEditingController(text: '${selected.costPrice}');
     });
   }
 
-  int get _total => _poItems.fold(0, (s, i) => s + (i['qty'] as int) * (i['cost'] as int));
+  double get _total => _poItems.fold(0.0, (s, i) => s + (i['qty'] as double) * (i['cost'] as int));
 
   Future<void> _save() async {
-    if (_supplierCtrl.text.isEmpty || _poItems.isEmpty) {
-      showSnack(context, 'Add supplier and at least one item.', color: Colors.red); return;
+    if ((_selectedVendor == null && _supplierCtrl.text.isEmpty) || _poItems.isEmpty) {
+      showSnack(context, 'Select/Add vendor and at least one item.', color: Colors.red); return;
     }
     setState(() => _saving = true);
     final payload = {
-      'supplier': _supplierCtrl.text,
+      'supplier': _selectedVendor?.name ?? _supplierCtrl.text,
+      'vendor_id': _selectedVendor?.id,
       'details':  _detailsCtrl.text,
       'items': _poItems.map((i) {
         final p = i['product'] as Product;
@@ -687,7 +743,24 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
     appBar: AppBar(title: const Text('Create Purchase Order')),
     body: Column(children: [
       Expanded(child: ListView(padding: const EdgeInsets.all(16), children: [
-        TextField(controller: _supplierCtrl, decoration: kField('Supplier Name', icon: Icons.business)),
+        if (_fetchingVendors)
+          const LinearProgressIndicator()
+        else
+          DropdownButtonFormField<Vendor>(
+            value: _selectedVendor,
+            decoration: kField('Select Vendor', icon: Icons.person),
+            items: _vendors.map((v) => DropdownMenuItem(
+              value: v,
+              child: Text(v.name),
+            )).toList(),
+            onChanged: (v) => setState(() {
+              _selectedVendor = v;
+              if (v != null) _supplierCtrl.text = v.name;
+            }),
+          ),
+        const SizedBox(height: 10),
+        if (_selectedVendor == null)
+          TextField(controller: _supplierCtrl, decoration: kField('Vendor Name (New)', icon: Icons.business)),
         const SizedBox(height: 10),
         TextField(controller: _detailsCtrl, maxLines: 2, decoration: kField('Notes / Details (optional)')),
         const SizedBox(height: 16),
@@ -711,7 +784,7 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
             padding: const EdgeInsets.all(24),
             decoration: BoxDecoration(color: AppColors.grey50, borderRadius: BorderRadius.circular(12), border: Border.all(color: AppColors.grey200)),
             child: Column(children: [
-              Icon(Icons.add_shopping_cart, size: 48, color: AppColors.grey300),
+              const Icon(Icons.add_shopping_cart, size: 48, color: AppColors.grey300),
               const SizedBox(height: 8),
               Text('Tap "Add Item" to search products.\nCan\'t find a product? You can add it from there.',
                   style: TextStyle(color: AppColors.grey500, fontSize: 13), textAlign: TextAlign.center),
@@ -745,9 +818,9 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
                 Row(children: [
                   Expanded(child: TextField(
                     controller: _qtyCtrlMap[p.id],
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    onChanged: (v) => setState(() => _poItems[idx]['qty'] = int.tryParse(v) ?? 1),
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*'))],
+                    onChanged: (v) => setState(() => _poItems[idx]['qty'] = double.tryParse(v) ?? 1.0),
                     decoration: const InputDecoration(labelText: 'Qty',
                         contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8), border: OutlineInputBorder()),
                   )),
@@ -763,7 +836,7 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
                   const SizedBox(width: 10),
                   Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
                     Text('Subtotal', style: TextStyle(fontSize: 10, color: AppColors.grey500)),
-                    Text('PKR ${(item['qty'] as int) * (item['cost'] as int)}',
+                    Text('PKR ${((item['qty'] as double) * (item['cost'] as int)).toStringAsFixed(2)}',
                         style: const TextStyle(fontWeight: FontWeight.bold, color: kGreen, fontSize: 13)),
                   ]),
                 ]),
@@ -776,7 +849,7 @@ class _CreatePOScreenState extends State<CreatePOScreen> {
             Text('${_poItems.length} item(s)', style: TextStyle(color: AppColors.grey600, fontSize: 13)),
             Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
               const Text('Total Cost', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              Text('PKR $_total', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 22, color: kGreen)),
+              Text('PKR ${_total.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 22, color: kGreen)),
             ]),
           ]),
           const SizedBox(height: 10),
@@ -798,8 +871,11 @@ class _EditPOScreenState extends State<EditPOScreen> {
   late TextEditingController _supplierCtrl;
   late TextEditingController _detailsCtrl;
   List<Product>              _inventory = [];
+  List<Vendor>               _vendors   = [];
+  Vendor?                    _selectedVendor;
   final List<Map<String, dynamic>> _poItems   = [];
   bool _saving = false;
+  bool _fetchingVendors = true;
 
   final Map<int, TextEditingController> _qtyCtrlMap  = {};
   final Map<int, TextEditingController> _costCtrlMap = {};
@@ -824,7 +900,7 @@ class _EditPOScreenState extends State<EditPOScreen> {
         quantity:  999,
         stockQty:  999,
       );
-      final qty  = (item['qty_ordered'] as num?)?.toInt() ?? 1;
+      final qty  = (item['qty_ordered'] as num?)?.toDouble() ?? 1.0;
       final cost = (item['cost_price']  as num?)?.toInt() ?? 0;
       _poItems.add({'product': tempProduct, 'qty': qty, 'cost': cost, 'po_item_id': item['id']});
       _qtyCtrlMap[tempProduct.id]  = TextEditingController(text: '$qty');
@@ -832,6 +908,7 @@ class _EditPOScreenState extends State<EditPOScreen> {
     }
 
     _fetchInventory();
+    _fetchVendors();
   }
 
   @override
@@ -852,6 +929,23 @@ class _EditPOScreenState extends State<EditPOScreen> {
     } catch (_) {}
   }
 
+  Future<void> _fetchVendors() async {
+    try {
+      final res = await http.get(Uri.parse('$kApiUrl/api/vendors'));
+      if (res.statusCode == 200) {
+        final List<Vendor> vs = (json.decode(res.body)['data'] as List)
+            .map((j) => Vendor.fromJson(j)).toList();
+        setState(() {
+          _vendors = vs;
+          _fetchingVendors = false;
+          _selectedVendor = vs.where((v) => v.id == widget.po.vendorId).firstOrNull;
+        });
+      }
+    } catch (_) {
+      if (mounted) setState(() => _fetchingVendors = false);
+    }
+  }
+
   Future<void> _openPicker() async {
     final result = await showModalBottomSheet<Map<String, dynamic>>(
       context: context,
@@ -864,6 +958,7 @@ class _EditPOScreenState extends State<EditPOScreen> {
       ),
     );
     if (result == null) return;
+    if (!mounted) return;
 
     final selected  = result['product'] as Product;
     final pickedQty = result['qty'] as int;
@@ -873,22 +968,24 @@ class _EditPOScreenState extends State<EditPOScreen> {
       return;
     }
     await _fetchInventory();
+    if (!mounted) return;
     setState(() {
-      _poItems.add({'product': selected, 'qty': pickedQty, 'cost': selected.costPrice});
+      _poItems.add({'product': selected, 'qty': pickedQty.toDouble(), 'cost': selected.costPrice});
       _qtyCtrlMap[selected.id]  = TextEditingController(text: '$pickedQty');
       _costCtrlMap[selected.id] = TextEditingController(text: '${selected.costPrice}');
     });
   }
 
-  int get _total => _poItems.fold(0, (s, i) => s + (i['qty'] as int) * (i['cost'] as int));
+  double get _total => _poItems.fold(0.0, (s, i) => s + (i['qty'] as double) * (i['cost'] as int));
 
   Future<void> _save() async {
-    if (_supplierCtrl.text.isEmpty || _poItems.isEmpty) {
-      showSnack(context, 'Add supplier and at least one item.', color: Colors.red); return;
+    if ((_selectedVendor == null && _supplierCtrl.text.isEmpty) || _poItems.isEmpty) {
+      showSnack(context, 'Select/Add supplier and at least one item.', color: Colors.red); return;
     }
     setState(() => _saving = true);
     final payload = {
-      'supplier': _supplierCtrl.text,
+      'supplier': _selectedVendor?.name ?? _supplierCtrl.text,
+      'vendor_id': _selectedVendor?.id,
       'details':  _detailsCtrl.text,
       'items': _poItems.map((i) {
         final p = i['product'] as Product;
@@ -925,7 +1022,24 @@ class _EditPOScreenState extends State<EditPOScreen> {
     appBar: AppBar(title: Text('Edit PO#${widget.po.id}')),
     body: Column(children: [
       Expanded(child: ListView(padding: const EdgeInsets.all(16), children: [
-        TextField(controller: _supplierCtrl, decoration: kField('Supplier Name', icon: Icons.business)),
+        if (_fetchingVendors)
+          const LinearProgressIndicator()
+        else
+          DropdownButtonFormField<Vendor>(
+            value: _selectedVendor,
+            decoration: kField('Select Vendor', icon: Icons.person),
+            items: _vendors.map((v) => DropdownMenuItem(
+              value: v,
+              child: Text(v.name),
+            )).toList(),
+            onChanged: (v) => setState(() {
+              _selectedVendor = v;
+              if (v != null) _supplierCtrl.text = v.name;
+            }),
+          ),
+        const SizedBox(height: 10),
+        if (_selectedVendor == null)
+          TextField(controller: _supplierCtrl, decoration: kField('Vendor Name (New)', icon: Icons.business)),
         const SizedBox(height: 10),
         TextField(controller: _detailsCtrl, maxLines: 2, decoration: kField('Notes / Details (optional)')),
         const SizedBox(height: 16),
@@ -980,9 +1094,9 @@ class _EditPOScreenState extends State<EditPOScreen> {
                 Row(children: [
                   Expanded(child: TextField(
                     controller: _qtyCtrlMap[p.id],
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    onChanged: (v) => setState(() => _poItems[idx]['qty'] = int.tryParse(v) ?? 1),
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*'))],
+                    onChanged: (v) => setState(() => _poItems[idx]['qty'] = double.tryParse(v) ?? 1.0),
                     decoration: const InputDecoration(labelText: 'Qty',
                         contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8), border: OutlineInputBorder()),
                   )),
@@ -998,7 +1112,7 @@ class _EditPOScreenState extends State<EditPOScreen> {
                   const SizedBox(width: 10),
                   Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
                     Text('Subtotal', style: TextStyle(fontSize: 10, color: AppColors.grey500)),
-                    Text('PKR ${(item['qty'] as int) * (item['cost'] as int)}',
+                    Text('PKR ${((item['qty'] as double) * (item['cost'] as int)).toStringAsFixed(2)}',
                         style: const TextStyle(fontWeight: FontWeight.bold, color: kGreen, fontSize: 13)),
                   ]),
                 ]),
@@ -1011,7 +1125,7 @@ class _EditPOScreenState extends State<EditPOScreen> {
             Text('${_poItems.length} item(s)', style: TextStyle(color: AppColors.grey600, fontSize: 13)),
             Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
               const Text('Total Cost', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13)),
-              Text('PKR $_total', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 22, color: kGreen)),
+              Text('PKR ${_total.toStringAsFixed(2)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 22, color: kGreen)),
             ]),
           ]),
           const SizedBox(height: 10),
@@ -1032,11 +1146,27 @@ class ReceiveStockScreen extends StatefulWidget {
 class _ReceiveStockScreenState extends State<ReceiveStockScreen> {
   late Map<int, TextEditingController> _ctrlMap;
   bool _saving = false;
+  List<Warehouse> _warehouses = [];
+  int _selectedWarehouseId = 1;
 
   @override
   void initState() {
     super.initState();
     _ctrlMap = {for (final i in widget.po.items) i['id'] as int: TextEditingController(text: '0')};
+    _fetchWarehouses();
+  }
+
+  Future<void> _fetchWarehouses() async {
+    try {
+      final res = await http.get(Uri.parse('$kApiUrl/api/warehouses'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _warehouses = (json.decode(res.body)['data'] as List)
+              .map((j) => Warehouse.fromJson(j))
+              .toList();
+        });
+      }
+    } catch (_) {}
   }
 
   @override
@@ -1050,10 +1180,11 @@ class _ReceiveStockScreenState extends State<ReceiveStockScreen> {
     try {
       final payload = {
         'po_id': widget.po.id,
+        'warehouse_id': _selectedWarehouseId,
         'items': widget.po.items.map((i) => {
           'po_item_id':   i['id'],
           'item_id':      i['item_id'],
-          'qty_received': int.tryParse(_ctrlMap[i['id'] as int]?.text ?? '0') ?? 0,
+          'qty_received': double.tryParse(_ctrlMap[i['id'] as int]?.text ?? '0') ?? 0.0,
         }).toList(),
       };
       final res = await http.post(Uri.parse('$kApiUrl/api/purchase-orders/receive'),
@@ -1083,31 +1214,50 @@ class _ReceiveStockScreenState extends State<ReceiveStockScreen> {
             ]),
             Text(widget.po.status, style: TextStyle(color: AppColors.orange700, fontWeight: FontWeight.bold)),
           ])))),
+      if (_warehouses.isNotEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+          child: DropdownButtonFormField<int>(
+            value: _selectedWarehouseId,
+            decoration: kField('Receive into Warehouse', icon: Icons.warehouse),
+            items: _warehouses
+                .map((w) => DropdownMenuItem(
+                      value: w.id,
+                      child: Text(w.name),
+                    ))
+                .toList(),
+            onChanged: (v) {
+              if (v != null) {
+                setState(() => _selectedWarehouseId = v);
+              }
+            },
+          ),
+        ),
       Expanded(child: ListView.builder(
         padding: const EdgeInsets.symmetric(horizontal: 12),
         itemCount: widget.po.items.length,
         itemBuilder: (_, i) {
           final item      = widget.po.items[i];
           final poItemId  = item['id'] as int;
-          final ordered   = item['qty_ordered']  as int;
-          final received  = item['qty_received'] as int;
+          final ordered   = (item['qty_ordered']  as num).toDouble();
+          final received  = (item['qty_received'] as num).toDouble();
           final remaining = ordered - received;
           return Card(margin: const EdgeInsets.only(bottom: 8),
             child: Padding(padding: const EdgeInsets.all(12),
               child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                 Text(item['item_desc'] ?? '', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14)),
                 const SizedBox(height: 6),
-                Text('Ordered: $ordered  |  Received: $received  |  Remaining: $remaining',
+                Text('Ordered: $ordered  |  Received: $received  |  Remaining: ${remaining.toStringAsFixed(2)}',
                     style: TextStyle(color: AppColors.grey600, fontSize: 12)),
                 const SizedBox(height: 8),
                 Row(children: [
                   const Text('Receiving now:  ', style: TextStyle(fontWeight: FontWeight.w600)),
-                  SizedBox(width: 80, child: TextField(
+                  SizedBox(width: 100, child: TextField(
                     controller: _ctrlMap[poItemId],
-                    keyboardType: TextInputType.number,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    keyboardType: const TextInputType.numberWithOptions(decimal: true),
+                    inputFormatters: [FilteringTextInputFormatter.allow(RegExp(r'^\d*\.?\d*'))],
                     decoration: const InputDecoration(
-                        suffixText: 'pcs',
+                        suffixText: 'unit',
                         contentPadding: EdgeInsets.symmetric(horizontal: 10, vertical: 8),
                         border: OutlineInputBorder()),
                   )),

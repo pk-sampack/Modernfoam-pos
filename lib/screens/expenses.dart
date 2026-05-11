@@ -52,15 +52,17 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
         paymentAccounts = data['payment_accounts'];
       }
     } catch (e) {
-      if (mounted) Navigator.pop(context); // Close loading
+      if (!mounted) return;
+      Navigator.pop(context); // Close loading
       showSnack(context, 'Failed to load accounts', color: Colors.red);
       return;
     }
     
-    if (mounted) Navigator.pop(context); // Close loading dialog
+    if (!mounted) return;
+    Navigator.pop(context); // Close loading dialog
 
     if (expenseAccounts.isEmpty || paymentAccounts.isEmpty) {
-      if (mounted) showSnack(context, 'Please ensure you have Expense and Cash/Bank accounts set up in your Chart of Accounts.', color: Colors.orange);
+      showSnack(context, 'Please ensure you have Expense and Cash/Bank accounts set up in your Chart of Accounts.', color: Colors.orange);
       return;
     }
 
@@ -111,7 +113,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
               const Text('Expense Category:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.grey)),
               const SizedBox(height: 4),
               DropdownButtonFormField<int>(
-                value: selectedExpenseId,
+                initialValue: selectedExpenseId,
                 decoration: kField(''),
                 items: expenseAccounts.map((a) => DropdownMenuItem<int>(
                   value: a['id'],
@@ -124,7 +126,7 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
               const Text('Paid From:', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 12, color: Colors.grey)),
               const SizedBox(height: 4),
               DropdownButtonFormField<int>(
-                value: selectedPaymentId,
+                initialValue: selectedPaymentId,
                 decoration: kField(''),
                 items: paymentAccounts.map((a) => DropdownMenuItem<int>(
                   value: a['id'],
@@ -156,8 +158,10 @@ class _ExpensesScreenState extends State<ExpensesScreen> {
                   })
                 );
 
-                if (res.statusCode == 200 && ctx.mounted) {
+                if (!ctx.mounted) return;
+                if (res.statusCode == 200) {
                   Navigator.pop(ctx);
+                  if (!mounted) return;
                   showSnack(context, 'Expense logged successfully!');
                   _fetchExpenses();
                 }

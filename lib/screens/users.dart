@@ -39,7 +39,9 @@ class _UserManagementScreenState extends State<UserManagementScreen> {
         body: json.encode({'is_active': !u.isActive}));
     if (res.statusCode == 200) {
       _fetch();
-    } else if (mounted) showSnack(context, 'Failed to update.', color: Colors.red);
+    } else if (mounted) {
+      showSnack(context, 'Failed to update.', color: Colors.red);
+    }
   }
 
   Future<void> _delete(AppUser u) async {

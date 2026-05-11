@@ -70,7 +70,7 @@ class _ProfitLossScreenState extends State<ProfitLossScreen> {
       children: [
         Container(
           padding: const EdgeInsets.symmetric(vertical: 8, horizontal: 12),
-          color: color.withOpacity(0.1),
+          color: color.withValues(alpha: 0.1),
           width: double.infinity,
           child: Text(title, style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: color)),
         ),

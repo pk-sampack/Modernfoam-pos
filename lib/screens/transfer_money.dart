@@ -77,7 +77,7 @@ class _TransferMoneyScreenState extends State<TransferMoneyScreen> {
               TextField(controller: _amtCtrl, keyboardType: TextInputType.number, inputFormatters: [FilteringTextInputFormatter.digitsOnly], decoration: kField('Amount to Transfer')),
               const SizedBox(height: 15),
               DropdownButtonFormField<int>(
-                value: _fromId,
+                initialValue: _fromId,
                 decoration: kField('From Account (Source)'),
                 items: _accounts.map((a) => DropdownMenuItem<int>(value: a['id'], child: Text(a['account_name']))).toList(),
                 onChanged: (v) => setState(() => _fromId = v),
@@ -86,7 +86,7 @@ class _TransferMoneyScreenState extends State<TransferMoneyScreen> {
               const Icon(Icons.arrow_downward, color: Colors.grey),
               const SizedBox(height: 15),
               DropdownButtonFormField<int>(
-                value: _toId,
+                initialValue: _toId,
                 decoration: kField('To Account (Destination)'),
                 items: _accounts.map((a) => DropdownMenuItem<int>(value: a['id'], child: Text(a['account_name']))).toList(),
                 onChanged: (v) => setState(() => _toId = v),

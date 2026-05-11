@@ -144,6 +144,7 @@ class _ExpensesTabState extends State<_ExpensesTab> {
     final res = await http.post(Uri.parse('$kApiUrl/api/expenses'),
         headers: {'Content-Type': 'application/json'},
         body: json.encode(payload));
+    if (!mounted) return;
     if (res.statusCode == 200) {
       _descCtrl.clear();
       _amtCtrl.clear();
@@ -153,8 +154,13 @@ class _ExpensesTabState extends State<_ExpensesTab> {
   }
 
   Future<void> _deleteExpense(int id) async {
-    await http.delete(Uri.parse('$kApiUrl/api/expenses/$id'));
-    _fetch();
+    final res = await http.delete(Uri.parse('$kApiUrl/api/expenses/$id?user_id=${AppSession.userId}'));
+    if (res.statusCode == 200) {
+      _fetch();
+    } else {
+      final error = json.decode(res.body)['detail'] ?? 'Failed to delete expense.';
+      if (mounted) showSnack(context, error, color: Colors.red);
+    }
   }
 
   int get _grossProfit => _totalRevenue - _totalCost;
@@ -382,11 +388,13 @@ class _AccountsPayableScreenState extends State<AccountsPayableScreen> {
                               'method': method,
                               'notes': noteCtrl.text
                             }));
-                        if (res.statusCode == 200 && ctx.mounted) {
+                        if (!ctx.mounted) return;
+                        if (res.statusCode == 200) {
                           Navigator.pop(ctx);
+                          if (!mounted) return;
                           showSnack(context, 'Payment of PKR $amt recorded.');
                           _fetch();
-                        } else if (ctx.mounted) {
+                        } else {
                           showSnack(ctx, 'Failed to record payment.',
                               color: Colors.red);
                         }
@@ -597,6 +605,8 @@ class ReportsMenuScreen extends StatelessWidget {
               Colors.teal, const AccountsReceivableScreen()),
           _tile(context, Icons.trending_up, 'Profit & Loss', Colors.green,
               const ProfitLossScreen()),
+          _tile(context, Icons.account_balance, 'Balance Sheet', Colors.blue,
+              const BalanceSheetScreen()),
           _tile(context, Icons.money_off, 'Expenses', Colors.red,
               const AccountsScreen()),
         ]),
@@ -662,8 +672,9 @@ class _SaleReportsScreenState extends State<SaleReportsScreen> {
       _from = DateTime(now.year, now.month, 1);
       _to = now;
       _fetch();
-    } else
+    } else {
       _pickRange();
+    }
   }
 
   Future<void> _pickRange() async {
@@ -980,7 +991,7 @@ class _SaleReportsScreenState extends State<SaleReportsScreen> {
                                       'product': Product(
                                           id: i.productId,
                                           sku: '',
-                                          name: i.productDesc,
+                                          name: i.productDesc.split('\n').first,
                                           size: '',
                                           thickness: '',
                                           itemType: '',
@@ -990,6 +1001,8 @@ class _SaleReportsScreenState extends State<SaleReportsScreen> {
                                           quantity: 0,
                                           stockQty: 0),
                                       'qty': i.qty,
+                                      'unit_price': i.unitPrice,
+                                      'product_desc': i.productDesc,
                                     })
                                 .toList();
 
@@ -1119,40 +1132,33 @@ class _ProfitLossScreenState extends State<ProfitLossScreen> {
   Future<void> _fetch() async {
     setState(() => _loading = true);
     try {
-      final sRes = await http.get(Uri.parse(
-          '$kApiUrl/api/sales?from_date=${_fmt(_from)}&to_date=${_fmt(_to)}'));
-      final eRes = await http.get(Uri.parse(
-          '$kApiUrl/api/expenses?from_date=${_fmt(_from)}&to_date=${_fmt(_to)}'));
-      if (sRes.statusCode == 200 && eRes.statusCode == 200) {
-        // Calculate P&L by subtracting returns
-        final allSales = (json.decode(sRes.body)['data'] as List)
-            .map((j) => Sale.fromJson(j))
-            .toList();
-        final completed =
-            allSales.where((s) => s.status == 'Completed').toList();
-        final returns = allSales.where((s) => s.status == 'Return').toList();
+      final res = await http.get(Uri.parse(
+          '$kApiUrl/api/accounting/profit-loss?from_date=${_fmt(_from)}&to_date=${_fmt(_to)}'));
+      if (res.statusCode == 200) {
+        final data = json.decode(res.body)['data'] as List;
+        
+        int rev = 0;
+        int cog = 0;
+        int exp = 0;
 
-        final exps = json.decode(eRes.body)['data'] as List;
+        for (final row in data) {
+          final code = row['account_code']?.toString() ?? '';
+          final dr = (row['total_debit'] as num?)?.toInt() ?? 0;
+          final cr = (row['total_credit'] as num?)?.toInt() ?? 0;
+
+          if (code.startsWith('4')) {
+            rev += (cr - dr);
+          } else if (code == '5000') {
+            cog += (dr - cr);
+          } else if (code.startsWith('5')) {
+            exp += (dr - cr);
+          }
+        }
 
         setState(() {
-          _revenue = completed.fold(0, (s, x) => s + x.finalTotal) -
-              returns.fold(0, (s, x) => s + x.finalTotal);
-
-          _cogs = completed.fold(
-                  0,
-                  (s, x) =>
-                      s +
-                      x.items.fold(
-                          0, (ss, i) => ss + (i.costPrice * i.qty).round())) -
-              returns.fold(
-                  0,
-                  (s, x) =>
-                      s +
-                      x.items.fold(
-                          0, (ss, i) => ss + (i.costPrice * i.qty).round()));
-
-          _expenses =
-              exps.fold(0, (s, e) => s + ((e['amount'] as num?)?.toInt() ?? 0));
+          _revenue = rev;
+          _cogs = cog;
+          _expenses = exp;
           _loading = false;
         });
       }
@@ -1319,4 +1325,104 @@ class SettingsScreen extends StatelessWidget {
         trailing: const Icon(Icons.arrow_forward_ios, size: 16),
         onTap: onTap,
       ));
+}
+
+// ═══════════════════════════════════════════════════════════════
+// BALANCE SHEET SCREEN
+// ═══════════════════════════════════════════════════════════════
+class BalanceSheetScreen extends StatefulWidget {
+  const BalanceSheetScreen({super.key});
+  @override
+  State<BalanceSheetScreen> createState() => _BalanceSheetScreenState();
+}
+
+class _BalanceSheetScreenState extends State<BalanceSheetScreen> {
+  DateTime _date = DateTime.now();
+  bool _loading = false;
+  List<Map<String, dynamic>> _data = [];
+
+  @override
+  void initState() {
+    super.initState();
+    _fetch();
+  }
+
+  String _fmt(DateTime d) =>
+      '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+
+  Future<void> _fetch() async {
+    setState(() => _loading = true);
+    try {
+      final res = await http.get(Uri.parse(
+          '$kApiUrl/api/accounting/balance-sheet?date=${_fmt(_date)}'));
+      if (res.statusCode == 200) {
+        setState(() {
+          _data = (json.decode(res.body)['data'] as List)
+              .map((e) => Map<String, dynamic>.from(e))
+              .toList();
+          _loading = false;
+        });
+      }
+    } catch (_) {
+      setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final assets = _data.where((e) => e['account_code'].toString().startsWith('1')).toList();
+    final liabilities = _data.where((e) => e['account_code'].toString().startsWith('2')).toList();
+    final equity = _data.where((e) => e['account_code'].toString().startsWith('3')).toList();
+
+    int totalAssets = assets.fold(0, (s, e) => s + (e['balance'] as num).toInt());
+    int totalLiab = liabilities.fold(0, (s, e) => s + (e['balance'] as num).toInt());
+    int totalEq = equity.fold(0, (s, e) => s + (e['balance'] as num).toInt());
+
+    return Scaffold(
+      appBar: AppBar(title: const Text('Balance Sheet')),
+      body: _loading
+          ? const Center(child: CircularProgressIndicator())
+          : ListView(padding: const EdgeInsets.all(16), children: [
+              _section('ASSETS', assets, totalAssets, Colors.green),
+              const SizedBox(height: 20),
+              _section('LIABILITIES', liabilities, -totalLiab, Colors.red),
+              const SizedBox(height: 20),
+              _section('EQUITY', equity, -totalEq, Colors.indigo),
+              const Divider(height: 40),
+              Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+                const Text('Total Liabilities & Equity', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+                Text('PKR ${-(totalLiab + totalEq)}', style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16, color: Colors.indigo)),
+              ]),
+              if (totalAssets != -(totalLiab + totalEq))
+                 Padding(
+                   padding: const EdgeInsets.only(top: 8),
+                   child: Text('Warning: Balance Mismatch (PKR ${totalAssets + totalLiab + totalEq})', 
+                        style: const TextStyle(color: Colors.red, fontSize: 12, fontWeight: FontWeight.bold)),
+                 ),
+            ]),
+    );
+  }
+
+  Widget _section(String title, List<Map<String, dynamic>> items, int total, Color color) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(title, style: TextStyle(fontWeight: FontWeight.bold, color: color, fontSize: 14)),
+      const Divider(),
+      ...items.map((e) {
+        int val = (e['balance'] as num).toInt();
+        if (title != 'ASSETS') val = -val;
+        return Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+            Text(e['account_name'] ?? ''),
+            Text('PKR $val'),
+          ]),
+        );
+      }),
+      const Divider(),
+      Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+        Text('Total $title', style: const TextStyle(fontWeight: FontWeight.bold)),
+        Text('PKR $total', style: const TextStyle(fontWeight: FontWeight.bold)),
+      ]),
+    ]);
+  }
 }

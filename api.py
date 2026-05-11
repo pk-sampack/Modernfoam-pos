@@ -9,6 +9,7 @@ from datetime import datetime
 import os
 import json
 import uuid
+import re
 from dotenv import load_dotenv
 import hashlib
 import hmac
@@ -63,6 +64,170 @@ def now_str():
 def generate_voucher_no():
     return f"VOU-{datetime.now().strftime('%Y%m%d')}-{str(uuid.uuid4())[:6].upper()}"
 
+def sku_part(value: Optional[str], fallback: str = "GEN", length: int = 4) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", (value or "").upper())
+    return (cleaned or fallback)[:length]
+
+def size_part(value: Optional[str]) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9]+", "", (value or "").upper())
+    return cleaned or "STD"
+
+def clean_text(value: Optional[str]) -> str:
+    return (value or "").strip()
+
+def build_sku_prefix(category: str = "", item_type: str = "", name: str = "", size: str = "", thickness: str = "") -> str:
+    prefix_parts = [
+        sku_part(category or item_type, "CAT", 4),
+        sku_part(item_type or name, "TYPE", 4),
+        sku_part(name, "ITEM", 4),
+        size_part(size),
+    ]
+    thick = size_part(thickness)
+    if thick != "STD":
+        prefix_parts.append(thick)
+    return "-".join(prefix_parts)
+
+def next_sku(cur, category: str = "", item_type: str = "", name: str = "", size: str = "", thickness: str = "") -> str:
+    prefix = build_sku_prefix(category, item_type, name, size, thickness)
+    cur.execute(
+        "SELECT sku FROM inventory WHERE sku LIKE %s ORDER BY sku DESC LIMIT 1;",
+        (f"{prefix}-%",),
+    )
+    row = cur.fetchone()
+    next_seq = 1
+    if row and row["sku"]:
+        match = re.search(r"-(\d+)$", row["sku"])
+        if match:
+            next_seq = int(match.group(1)) + 1
+    return f"{prefix}-{next_seq:04d}"
+
+
+def log_inventory_movement(cur, product_id, qty_change, movement_type, description, reference_id=None, warehouse_id=1):
+    # 1. Update total inventory (legacy/summary)
+    cur.execute("SELECT quantity FROM inventory WHERE id = %s FOR UPDATE", (product_id,))
+    row = cur.fetchone()
+    if not row: return
+    old_qty = float(row['quantity'] or 0)
+    new_qty = old_qty + float(qty_change)
+    cur.execute("UPDATE inventory SET quantity = %s WHERE id = %s", (new_qty, product_id))
+
+    # 2. Update specific warehouse stock
+    cur.execute("""
+        INSERT INTO stock_levels (warehouse_id, product_id, quantity)
+        VALUES (%s, %s, %s)
+        ON CONFLICT (warehouse_id, product_id)
+        DO UPDATE SET quantity = stock_levels.quantity + EXCLUDED.quantity
+    """, (warehouse_id, product_id, qty_change))
+
+    # 3. Log to ledger
+    cur.execute("""
+        INSERT INTO inventory_ledger (product_id, description, type, qty_change, balance_after, reference_id)
+        VALUES (%s, %s, %s, %s, %s, %s)
+    """, (product_id, f"[WH {warehouse_id}] {description}", movement_type, qty_change, new_qty, reference_id))
+
+
+@app.on_event("startup")
+def startup_db_init():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS inventory_ledger (
+                id SERIAL PRIMARY KEY,
+                product_id INTEGER NOT NULL REFERENCES inventory(id),
+                date TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                description TEXT,
+                type VARCHAR(50),
+                qty_change DECIMAL(12,2),
+                balance_after DECIMAL(12,2),
+                reference_id INTEGER
+            );
+        """)
+        # Phase 3: Add vendor_id to purchase_orders if missing
+        cur.execute("""
+            DO $$ 
+            BEGIN 
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                               WHERE table_name='purchase_orders' AND column_name='vendor_id') THEN
+                    ALTER TABLE purchase_orders ADD COLUMN vendor_id INTEGER REFERENCES vendors(id);
+                END IF;
+            END $$;
+        """)
+        # Phase 6: Add tax_rate to inventory if missing
+        cur.execute("""
+            DO $$ 
+            BEGIN 
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                               WHERE table_name='inventory' AND column_name='tax_rate') THEN
+                    ALTER TABLE inventory ADD COLUMN tax_rate FLOAT DEFAULT 0;
+                END IF;
+                IF NOT EXISTS (SELECT 1 FROM information_schema.columns 
+                               WHERE table_name='sales' AND column_name='tax_amount') THEN
+                    ALTER TABLE sales ADD COLUMN tax_amount INTEGER DEFAULT 0;
+                END IF;
+            END $$;
+        """)
+        # Ensure Sales Tax Payable account exists
+        get_default_account(cur, '2100', 'Sales Tax Payable', 'Liability')
+        conn.commit()
+    except:
+        pass
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/accounting/balance-sheet")
+def get_balance_sheet(date: str = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        date_filter = ""
+        params = []
+        if date:
+            date_filter = "AND je.date::text <= %s || ' 23:59:59'"
+            params.append(date)
+
+        query = f"""
+            SELECT c.account_code, c.account_name, c.account_type,
+                   COALESCE(SUM(jl.debit_amount - jl.credit_amount), 0) as balance
+            FROM chart_of_accounts c
+            LEFT JOIN journal_entry_lines jl ON c.id = jl.account_id
+            LEFT JOIN journal_entries je ON jl.journal_entry_id = je.id
+            WHERE (c.account_code LIKE '1%%' OR c.account_code LIKE '2%%' OR c.account_code LIKE '3%%'
+               OR LOWER(TRIM(c.account_type)) IN ('asset', 'liability', 'equity'))
+            {date_filter}
+            GROUP BY c.id, c.account_code, c.account_name, c.account_type
+            HAVING COALESCE(SUM(jl.debit_amount - jl.credit_amount), 0) != 0
+            ORDER BY c.account_code;
+        """
+        cur.execute(query, params)
+        data = list(cur.fetchall())
+
+        # Calculate Net Profit/Loss (Retained Earnings)
+        pl_query = f"""
+            SELECT COALESCE(SUM(jl.credit_amount - jl.debit_amount), 0) as profit
+            FROM chart_of_accounts c
+            JOIN journal_entry_lines jl ON c.id = jl.account_id
+            JOIN journal_entries je ON jl.journal_entry_id = je.id
+            WHERE (c.account_code LIKE '4%%' OR c.account_code LIKE '5%%'
+               OR LOWER(TRIM(c.account_type)) IN ('revenue', 'expense'))
+            {date_filter}
+        """
+        cur.execute(pl_query, params)
+        profit_row = cur.fetchone()
+        profit = profit_row["profit"] if profit_row else 0
+        
+        if profit != 0:
+            data.append({
+                "account_code": "3100",
+                "account_name": "Retained Earnings (Net Profit)",
+                "account_type": "Equity",
+                "balance": -float(profit)
+            })
+
+        return {"data": data}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
 
 # ─────────────────────────────────────────────────────────────────
 # PYDANTIC MODELS
@@ -75,6 +240,7 @@ class CartItem(BaseModel):
     cost_price:   int
     qty:          float
     subtotal:     float
+    tax_rate:     Optional[float] = 0
 
 class CheckoutPayload(BaseModel):
     customer_phone:  Optional[str] = ""
@@ -84,6 +250,7 @@ class CheckoutPayload(BaseModel):
     carriage_charge: int   = 0
     payment_method:  str   = "Cash"
     payment_type:    Optional[str] = "Cash"
+    warehouse_id:    Optional[int] = 1
     paid_amount:     int   = 0
     cart_items:      List[CartItem]
 
@@ -99,12 +266,13 @@ class SaleReturnPayload(BaseModel):
     original_sale_id: int
     return_items:     List[ReturnItem]
     created_by:       int
+    warehouse_id:     Optional[int] = 1
 
 class ApproveReturnPayload(BaseModel):
     approved_by: int
 
 class ProductCreate(BaseModel):
-    sku:        str
+    sku:        Optional[str] = ""
     name:       str
     size:       Optional[str] = ""
     thickness:  Optional[str] = ""
@@ -115,6 +283,7 @@ class ProductCreate(BaseModel):
     quantity:   float = 0
     stock_qty:  float = 0
     barcode:    Optional[str] = ""
+    tax_rate:   Optional[float] = 0
     allow_decimal: bool = False
 
 class ProductUpdate(BaseModel):
@@ -129,6 +298,7 @@ class ProductUpdate(BaseModel):
     quantity:   Optional[float] = None
     stock_qty:  Optional[float] = None
     barcode:    Optional[str]  = None
+    tax_rate:   Optional[float]  = None
     allow_decimal: Optional[bool] = None
 
 class BulkPriceUpdate(BaseModel):
@@ -136,6 +306,22 @@ class BulkPriceUpdate(BaseModel):
     update_type:    str           = "percentage"
     value:          float         = 0.0
     update_field:   str           = "price"
+
+class AttributeRename(BaseModel):
+    field: str
+    old_value: str
+    new_value: str
+
+class WarehouseCreate(BaseModel):
+    name: str
+    address: Optional[str] = ""
+
+class StockTransferPayload(BaseModel):
+    product_id: int
+    from_warehouse_id: int
+    to_warehouse_id: int
+    qty: float
+    created_by: int
 
 class POItem(BaseModel):
     item_id:    int
@@ -146,16 +332,18 @@ class POItem(BaseModel):
 
 class PurchaseOrderCreate(BaseModel):
     supplier:   str
+    vendor_id:  Optional[int] = None
     details:    Optional[str] = ""
     items:      List[POItem]
 
 class ReceiveStockItem(BaseModel):
     po_item_id:   int
     item_id:      int
-    qty_received: int
+    qty_received: float
 
 class ReceiveStockPayload(BaseModel):
     po_id: int
+    warehouse_id: Optional[int] = 1
     items: List[ReceiveStockItem]
 
 class ExpenseCreate(BaseModel):
@@ -328,13 +516,14 @@ def login(payload: LoginPayload):
                 "username": user["username"], "role": user["role"],
                 "is_active": user["is_active"]
             }
-    except:
-        pass
+    except Exception:
+        conn.rollback()
     finally:
         cur.close(); conn.close()
 
     if os.getenv("ALLOW_DEV_ADMIN", "false").lower() in ("1", "true", "yes"):
-        if payload.username == "admin" and payload.password == os.getenv("DEV_ADMIN_PASSWORD", "admin123"):
+        dev_password = os.getenv("DEV_ADMIN_PASSWORD")
+        if dev_password and payload.username == "admin" and payload.password == dev_password:
             return {"id": 1, "name": "Administrator", "username": "admin", "role": "admin", "is_active": True}
     raise HTTPException(status_code=401, detail="Invalid credentials")
 
@@ -818,36 +1007,149 @@ def get_account_ledger(account_id: int):
 # ─────────────────────────────────────────────────────────────────
 
 @app.get("/api/inventory")
-def get_inventory(search: str = ""):
+def get_inventory(search: str = "", warehouse_id: Optional[int] = None):
     conn = get_db(); cur = conn.cursor()
     try:
-        if search:
-            cur.execute("""
-                SELECT * FROM inventory
-                WHERE name ILIKE %s OR size ILIKE %s OR item_type ILIKE %s OR sku ILIKE %s
-                ORDER BY name, size;
-            """, (f"%{search}%", f"%{search}%", f"%{search}%", f"%{search}%"))
+        if warehouse_id:
+            # Get quantity for specific warehouse
+            query = """
+                SELECT i.*, COALESCE(sl.quantity, 0) as quantity
+                FROM inventory i
+                LEFT JOIN stock_levels sl ON i.id = sl.product_id AND sl.warehouse_id = %s
+            """
+            params = [warehouse_id]
         else:
-            cur.execute("SELECT * FROM inventory ORDER BY name, size;")
+            # Get total quantity across all warehouses
+            query = """
+                SELECT i.*, (SELECT COALESCE(SUM(quantity), 0) FROM stock_levels WHERE product_id = i.id) as quantity
+                FROM inventory i
+            """
+            params = []
+
+        if search:
+            query += """
+                WHERE name ILIKE %s OR size ILIKE %s OR thickness ILIKE %s
+                   OR item_type ILIKE %s OR category ILIKE %s OR sku ILIKE %s
+                   OR barcode ILIKE %s
+            """
+            params.extend([f"%{search}%"] * 7)
+
+        query += " ORDER BY category, item_type, name, size;"
+        cur.execute(query, params)
         return {"data": cur.fetchall()}
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
 
-@app.post("/api/inventory")
-def add_product(p: ProductCreate):
+@app.get("/api/inventory/attributes")
+def get_inventory_attributes():
     conn = get_db(); cur = conn.cursor()
     try:
+        def distinct_values(column):
+            cur.execute(
+                f"""
+                SELECT DISTINCT {column} AS value
+                FROM inventory
+                WHERE {column} IS NOT NULL AND TRIM({column}) != ''
+                ORDER BY {column};
+                """
+            )
+            return [r["value"] for r in cur.fetchall()]
+
+        return {
+            "categories": distinct_values("category"),
+            "item_types": distinct_values("item_type"),
+            "sizes": distinct_values("size"),
+            "thicknesses": distinct_values("thickness"),
+            "suggested_categories": [
+                "Foam", "Mattress", "Pillow", "Sofa Material", "Accessories"
+            ],
+            "suggested_item_types": [
+                "Sheet", "Roll", "Cushion", "Mattress", "Bonded Foam", "Fabric"
+            ],
+            "suggested_thicknesses": [
+                "1 inch", "2 inch", "3 inch", "4 inch", "6 inch", "8 inch"
+            ],
+        }
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.put("/api/inventory/attributes/rename")
+def rename_inventory_attribute(payload: AttributeRename):
+    allowed = {"category", "item_type", "size", "thickness"}
+    field = clean_text(payload.field)
+    old_value = clean_text(payload.old_value)
+    new_value = clean_text(payload.new_value)
+    if field not in allowed:
+        raise HTTPException(status_code=422, detail="Invalid attribute field")
+    if not old_value or not new_value:
+        raise HTTPException(status_code=422, detail="Old and new values are required")
+
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute(
+            f"UPDATE inventory SET {field} = %s WHERE LOWER(TRIM({field})) = LOWER(TRIM(%s));",
+            (new_value, old_value),
+        )
+        updated = cur.rowcount
+        conn.commit()
+        return {"message": "Attribute updated", "updated": updated}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/inventory/generate-sku")
+def generate_inventory_sku(
+    category: str = "",
+    item_type: str = "",
+    name: str = "",
+    size: str = "",
+    thickness: str = "",
+):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        return {"sku": next_sku(cur, category, item_type, name, size, thickness)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/inventory")
+def add_product(p: ProductCreate, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager or admin can add products")
+    conn = get_db(); cur = conn.cursor()
+    try:
+        p.name = clean_text(p.name)
+        p.category = clean_text(p.category)
+        p.item_type = clean_text(p.item_type)
+        p.size = clean_text(p.size)
+        p.thickness = clean_text(p.thickness)
+        p.sku = clean_text(p.sku) or next_sku(cur, p.category, p.item_type, p.name, p.size, p.thickness)
+        p.barcode = clean_text(p.barcode) or p.sku
+
+        if not p.name:
+            raise HTTPException(status_code=422, detail="Product name is required")
+        if not p.category or not p.item_type:
+            raise HTTPException(status_code=422, detail="Category and product type are required")
+
         cur.execute("SELECT id FROM inventory WHERE sku = %s", (p.sku,))
         if cur.fetchone():
             raise HTTPException(status_code=400, detail=f"Product with SKU '{p.sku}' already exists")
+        cur.execute("SELECT id FROM inventory WHERE barcode = %s", (p.barcode,))
+        if cur.fetchone():
+            raise HTTPException(status_code=400, detail=f"Product with barcode '{p.barcode}' already exists")
 
         cur.execute("""
-            INSERT INTO inventory (sku, name, size, thickness, item_type, category, price, cost_price, quantity, stock_qty, barcode, allow_decimal)
-            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;
+            INSERT INTO inventory (sku, name, size, thickness, item_type, category, price, cost_price, quantity, stock_qty, barcode, tax_rate, allow_decimal)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id;
         """, (p.sku, p.name, p.size, p.thickness, p.item_type, p.category,
-              p.price, p.cost_price, p.quantity, p.stock_qty, p.barcode or p.sku, p.allow_decimal))
+              p.price, p.cost_price, p.quantity, p.stock_qty, p.barcode, p.tax_rate or 0, p.allow_decimal))
         new_id = cur.fetchone()["id"]
         conn.commit()
         cur.execute("SELECT * FROM inventory WHERE id = %s;", (new_id,))
@@ -861,20 +1163,45 @@ def add_product(p: ProductCreate):
         cur.close(); conn.close()
 
 @app.put("/api/inventory/{product_id}")
-def update_product(product_id: int, p: ProductUpdate):
+def update_product(product_id: int, p: ProductUpdate, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager or admin can update products")
     conn = get_db(); cur = conn.cursor()
     try:
+        for attr in ("sku", "name", "category", "item_type", "size", "thickness", "barcode"):
+            value = getattr(p, attr)
+            if value is not None:
+                setattr(p, attr, clean_text(str(value)))
+
         if p.sku:
             cur.execute("SELECT id FROM inventory WHERE sku = %s AND id != %s", (p.sku, product_id))
             if cur.fetchone():
                 raise HTTPException(status_code=400, detail=f"Product with SKU '{p.sku}' already exists")
+        if p.barcode:
+            cur.execute("SELECT id FROM inventory WHERE barcode = %s AND id != %s", (p.barcode, product_id))
+            if cur.fetchone():
+                raise HTTPException(status_code=400, detail=f"Product with barcode '{p.barcode}' already exists")
 
         fields = {k: v for k, v in p.dict().items() if v is not None}
         if not fields:
             raise HTTPException(status_code=400, detail="No fields to update.")
-        set_clause = ", ".join(f"{k} = %s" for k in fields)
-        cur.execute(f"UPDATE inventory SET {set_clause} WHERE id = %s;",
-                    list(fields.values()) + [product_id])
+
+        if "quantity" in fields:
+            new_qty = float(fields["quantity"])
+            cur.execute("SELECT quantity FROM inventory WHERE id = %s FOR UPDATE", (product_id,))
+            row = cur.fetchone()
+            if row:
+                old_qty = float(row["quantity"] or 0)
+                delta = new_qty - old_qty
+                if delta != 0:
+                    log_inventory_movement(cur, product_id, delta, "adjustment", "Manual quantity update", product_id)
+            del fields["quantity"] # Already updated via log_inventory_movement
+
+        if fields:
+            set_clause = ", ".join(f"{k} = %s" for k in fields)
+            cur.execute(f"UPDATE inventory SET {set_clause} WHERE id = %s;",
+                        list(fields.values()) + [product_id])
+        
         conn.commit()
         return {"message": "Product updated."}
     except HTTPException:
@@ -886,7 +1213,9 @@ def update_product(product_id: int, p: ProductUpdate):
         cur.close(); conn.close()
 
 @app.delete("/api/inventory/{product_id}")
-def delete_product(product_id: int):
+def delete_product(product_id: int, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager or admin can delete products")
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute("DELETE FROM inventory WHERE id = %s;", (product_id,))
@@ -894,6 +1223,24 @@ def delete_product(product_id: int):
         return {"message": "Product deleted."}
     except Exception as e:
         conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+@app.get("/api/inventory/{product_id}/ledger")
+def get_product_ledger(product_id: int):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("""
+            SELECT id, date::text, description, type, qty_change, balance_after, reference_id 
+            FROM inventory_ledger 
+            WHERE product_id = %s 
+            ORDER BY date DESC, id DESC
+            LIMIT 100;
+        """, (product_id,))
+        return {"data": cur.fetchall()}
+    except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
     finally:
         cur.close(); conn.close()
@@ -938,7 +1285,16 @@ def process_checkout(payload: CheckoutPayload):
         total_amount = sum(i.subtotal for i in payload.cart_items)
         discount_amount = int(round(total_amount * payload.discount_value / 100)) if payload.discount_type == "percentage" else int(payload.discount_value)
         discount_amount = min(discount_amount, total_amount)
-        final_total = total_amount - discount_amount + payload.carriage_charge
+        
+        # Calculate Tax
+        tax_total = 0
+        for item in payload.cart_items:
+            # Pro-rata discount for tax calculation if needed, but usually tax is on (gross - discount)
+            # For simplicity: tax = sum(item.subtotal * tax_rate)
+            tax_total += (item.subtotal * (item.tax_rate or 0) / 100.0)
+        
+        tax_total = int(round(tax_total))
+        final_total = total_amount - discount_amount + payload.carriage_charge + tax_total
 
         payment_type = payload.payment_type or payload.payment_method
         if payment_type == "Credit" and payload.customer_id:
@@ -949,22 +1305,40 @@ def process_checkout(payload: CheckoutPayload):
 
         cur.execute("""
             INSERT INTO sales (customer_phone, customer_id, total_amount, discount_amount,
-                 carriage_charge, final_total, status, payment_type, date)
-            VALUES (%s,%s,%s,%s,%s,%s,'Completed',%s,%s) RETURNING id;
+                 carriage_charge, tax_amount, final_total, status, payment_type, date)
+            VALUES (%s,%s,%s,%s,%s,%s,%s,'Completed',%s,%s) RETURNING id;
         """, (payload.customer_phone, payload.customer_id, total_amount, discount_amount,
-              payload.carriage_charge, final_total, payment_type, now_str()))
+              payload.carriage_charge, tax_total, final_total, payment_type, now_str()))
         sale_id = cur.fetchone()["id"]
 
+        wh_id = payload.warehouse_id or 1
         for item in payload.cart_items:
+            # 1. Server-side Stock Validation (per warehouse)
+            cur.execute("""
+                SELECT i.name, COALESCE(sl.quantity, 0) as qty
+                FROM inventory i
+                LEFT JOIN stock_levels sl ON i.id = sl.product_id AND sl.warehouse_id = %s
+                WHERE i.id = %s FOR UPDATE
+            """, (wh_id, item.product_id))
+            inv = cur.fetchone()
+            if not inv:
+                raise HTTPException(status_code=404, detail=f"Product ID {item.product_id} not found")
+            if inv['qty'] < item.qty:
+                raise HTTPException(status_code=400, detail=f"Insufficient stock in Warehouse {wh_id} for {inv['name']}. Available: {inv['qty']}")
+
+            # 2. Update and Log
             cur.execute("""
                 INSERT INTO sales_items (sale_id, product_id, product_desc, qty, unit_price, cost_price, subtotal)
                 VALUES (%s,%s,%s,%s,%s,%s,%s);
             """, (sale_id, item.product_id, item.product_desc, item.qty, item.unit_price, item.cost_price, item.subtotal))
-            cur.execute("UPDATE inventory SET quantity = quantity - %s WHERE id = %s;", (item.qty, item.product_id))
+            log_inventory_movement(cur, item.product_id, -item.qty, "sale", f"POS Sale #{sale_id}", sale_id, warehouse_id=wh_id)
 
         cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
         ar_acct   = get_default_account(cur, '1200', 'Accounts Receivable', 'Asset')
         rev_acct  = get_default_account(cur, '4000', 'Sales Revenue', 'Revenue')
+        inv_acct  = get_default_account(cur, '1100', 'Inventory Asset', 'Asset')
+        cogs_acct = get_default_account(cur, '5000', 'Cost of Goods Sold', 'Expense')
+        tax_acct  = get_default_account(cur, '2100', 'Sales Tax Payable', 'Liability')
         
         lines = []
         if payment_type == 'Credit':
@@ -972,7 +1346,16 @@ def process_checkout(payload: CheckoutPayload):
         else:
             lines.append({'account_id': cash_acct, 'debit': final_total, 'credit': 0})
             
-        lines.append({'account_id': rev_acct, 'debit': 0, 'credit': final_total})
+        lines.append({'account_id': rev_acct, 'debit': 0, 'credit': final_total - tax_total})
+        if tax_total > 0:
+            lines.append({'account_id': tax_acct, 'debit': 0, 'credit': tax_total})
+
+        # COGS and Inventory reduction
+        total_cost = sum(i.cost_price * i.qty for i in payload.cart_items)
+        if total_cost > 0:
+            lines.append({'account_id': cogs_acct, 'debit': total_cost, 'credit': 0})
+            lines.append({'account_id': inv_acct, 'debit': 0, 'credit': total_cost})
+
         post_journal_entry(cur, now_str()[:10], f"POS Sale #{sale_id}", "Sale", sale_id, lines)
 
         conn.commit()
@@ -1082,9 +1465,9 @@ def request_return(payload: SaleReturnPayload):
         refund_total = sum(i.effective_price * i.qty for i in payload.return_items)
 
         cur.execute("""
-            INSERT INTO pending_returns (original_sale_id, return_items, refund_total, created_by, status)
-            VALUES (%s, %s, %s, %s, 'pending') RETURNING id;
-        """, (payload.original_sale_id, json.dumps([i.dict() for i in payload.return_items]), refund_total, payload.created_by))
+            INSERT INTO pending_returns (original_sale_id, return_items, refund_total, created_by, status, warehouse_id)
+            VALUES (%s, %s, %s, %s, 'pending', %s) RETURNING id;
+        """, (payload.original_sale_id, json.dumps([i.dict() for i in payload.return_items]), refund_total, payload.created_by, payload.warehouse_id or 1))
         pending_id = cur.fetchone()["id"]
 
         conn.commit()
@@ -1167,9 +1550,36 @@ async def approve_return(return_id: int, request: Request):
                 VALUES (%s,%s,%s,%s,%s,%s,%s);
             """, (return_sale_id, item["product_id"], item["product_desc"], abs(item["qty"]), item["effective_price"], item["cost_price"], abs(item["effective_price"] * item["qty"])))
             
-            cur.execute("UPDATE inventory SET quantity = quantity + %s WHERE id = %s;", (abs(item["qty"]), item["product_id"]))
+            wh_id = pending.get("warehouse_id") or 1
+            log_inventory_movement(cur, item["product_id"], abs(item["qty"]), "return", f"Return Sale #{return_sale_id} (Orig: #{pending['original_sale_id']})", return_sale_id, warehouse_id=wh_id)
 
         cur.execute("UPDATE pending_returns SET status = 'approved', approved_by = %s, approved_at = NOW() WHERE id = %s", (approved_by, return_id))
+
+        # --- FINANCIAL JOURNAL ENTRY ---
+        cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
+        ar_acct   = get_default_account(cur, '1200', 'Accounts Receivable', 'Asset')
+        # We use a dedicated Sales Return account (contra-revenue)
+        sr_acct   = get_default_account(cur, '4100', 'Sales Returns', 'Revenue')
+        inv_acct  = get_default_account(cur, '1100', 'Inventory Asset', 'Asset')
+        cogs_acct = get_default_account(cur, '5000', 'Cost of Goods Sold', 'Expense')
+
+        lines = []
+        # Debit Sales Returns (effectively reducing revenue)
+        lines.append({'account_id': sr_acct, 'debit': positive_total, 'credit': 0})
+        
+        # Credit AR or Cash (returning money or reducing debt)
+        if sale and sale["customer_id"]:
+            lines.append({'account_id': ar_acct, 'debit': 0, 'credit': positive_total, 'customer_id': sale["customer_id"]})
+        else:
+            lines.append({'account_id': cash_acct, 'debit': 0, 'credit': positive_total})
+
+        # Reverse COGS (Debit Inventory, Credit COGS)
+        total_return_cost = sum(abs(i["cost_price"] * i["qty"]) for i in return_items)
+        if total_return_cost > 0:
+            lines.append({'account_id': inv_acct, 'debit': total_return_cost, 'credit': 0})
+            lines.append({'account_id': cogs_acct, 'debit': 0, 'credit': total_return_cost})
+
+        post_journal_entry(cur, now_str()[:10], f"Sale Return Approved #{return_id} (Orig: #{pending['original_sale_id']})", "SaleReturn", return_sale_id, lines, user_id=approved_by)
         conn.commit()
         return {"message": "Return approved and processed.", "return_sale_id": return_sale_id}
     except HTTPException:
@@ -1218,7 +1628,7 @@ def get_purchase_orders():
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute("""
-            SELECT id, date, supplier, details, total_cost, status, COALESCE(paid_amount, 0) AS paid_amount
+            SELECT id, date, supplier, vendor_id, details, total_cost, status, COALESCE(paid_amount, 0) AS paid_amount
             FROM purchase_orders WHERE status != 'Deleted' ORDER BY id DESC;
         """)
         pos = cur.fetchall()
@@ -1245,7 +1655,8 @@ def update_purchase_order(po_id: int, payload: PurchaseOrderCreate):
             raise HTTPException(status_code=400, detail="Cannot edit completed or fully paid PO")
         total_cost = sum(i.qty_ordered * i.cost_price for i in payload.items)
         cur.execute("DELETE FROM po_items WHERE po_id = %s;", (po_id,))
-        cur.execute("UPDATE purchase_orders SET supplier = %s, details = %s, total_cost = %s WHERE id = %s;", (payload.supplier, payload.details, total_cost, po_id))
+        cur.execute("UPDATE purchase_orders SET supplier = %s, vendor_id = %s, details = %s, total_cost = %s WHERE id = %s;", 
+                    (payload.supplier, payload.vendor_id, payload.details, total_cost, po_id))
         for item in payload.items:
             cur.execute("""
                 INSERT INTO po_items (po_id, item_id, item_desc, qty_ordered, qty_received, cost_price, sale_price)
@@ -1266,9 +1677,9 @@ def create_purchase_order(payload: PurchaseOrderCreate):
     try:
         total_cost = sum(i.qty_ordered * i.cost_price for i in payload.items)
         cur.execute("""
-            INSERT INTO purchase_orders (date, supplier, details, total_cost, status, paid_amount)
-            VALUES (%s,%s,%s,%s,'Pending',0) RETURNING id;
-        """, (now_str(), payload.supplier, payload.details, total_cost))
+            INSERT INTO purchase_orders (date, supplier, vendor_id, details, total_cost, status, paid_amount)
+            VALUES (%s,%s,%s,%s,%s,'Pending',0) RETURNING id;
+        """, (now_str(), payload.supplier, payload.vendor_id, payload.details, total_cost))
         po_id = cur.fetchone()["id"]
         for item in payload.items:
             cur.execute("""
@@ -1284,7 +1695,9 @@ def create_purchase_order(payload: PurchaseOrderCreate):
         cur.close(); conn.close()
 
 @app.delete("/api/purchase-orders/{po_id}")
-def delete_purchase_order(po_id: int):
+def delete_purchase_order(po_id: int, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager or admin can delete purchase orders")
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute("""
@@ -1327,7 +1740,9 @@ def receive_stock(payload: ReceiveStockPayload):
             total_qty = old_qty + item.qty_received
             new_avg_cost = ((max(0, old_qty) * old_cost) + (item.qty_received * new_cost)) / (max(0, old_qty) + item.qty_received) if total_qty > 0 else new_cost
             
-            cur.execute("UPDATE inventory SET quantity = quantity + %s, cost_price = %s WHERE id = %s;", (item.qty_received, round(new_avg_cost), item.item_id))
+            cur.execute("UPDATE inventory SET cost_price = %s WHERE id = %s;", (round(new_avg_cost), item.item_id))
+            wh_id = payload.warehouse_id or 1
+            log_inventory_movement(cur, item.item_id, item.qty_received, "purchase", f"Stock received from PO #{payload.po_id}", payload.po_id, warehouse_id=wh_id)
             cur.execute("UPDATE po_items SET qty_received = qty_received + %s WHERE id = %s;", (item.qty_received, item.po_item_id))
             
         cur.execute("SELECT SUM(qty_ordered) as ordered, SUM(qty_received) as received FROM po_items WHERE po_id = %s;", (payload.po_id,))
@@ -1336,11 +1751,21 @@ def receive_stock(payload: ReceiveStockPayload):
         cur.execute("UPDATE purchase_orders SET status=%s WHERE id=%s;", (status, payload.po_id))
         
         if total_received_value > 0:
+            cur.execute("SELECT vendor_id, supplier FROM purchase_orders WHERE id = %s", (payload.po_id,))
+            po_row = cur.fetchone()
+            v_id = po_row["vendor_id"]
+
+            if v_id:
+                cur.execute("""
+                    INSERT INTO vendor_transactions (vendor_id, date, transaction_type, description, amount)
+                    VALUES (%s, %s, 'bill', %s, %s);
+                """, (v_id, now_str()[:10], f"Stock Received PO #{payload.po_id}", total_received_value))
+
             inv_acct = get_default_account(cur, '1100', 'Inventory Asset', 'Asset')
             ap_acct  = get_default_account(cur, '2000', 'Accounts Payable', 'Liability')
             lines = [
                 {'account_id': inv_acct, 'debit': total_received_value},
-                {'account_id': ap_acct, 'credit': total_received_value}
+                {'account_id': ap_acct, 'credit': total_received_value, 'vendor_id': v_id}
             ]
             post_journal_entry(cur, now_str()[:10], f"PO #{payload.po_id} Stock Received", "POReceipt", payload.po_id, lines)
 
@@ -1388,10 +1813,19 @@ def record_supplier_payment(payment: SupplierPaymentCreate):
         if updated and updated["paid"] >= updated["payable"]:
             cur.execute("UPDATE purchase_orders SET status = 'Paid' WHERE id = %s", (payment.po_id,))
 
+        cur.execute("SELECT vendor_id FROM purchase_orders WHERE id = %s", (payment.po_id,))
+        v_id = cur.fetchone()["vendor_id"]
+        
+        if v_id:
+            cur.execute("""
+                INSERT INTO vendor_transactions (vendor_id, date, transaction_type, description, amount)
+                VALUES (%s, %s, 'payment', %s, %s);
+            """, (v_id, payment.date, f"Payment PO #{payment.po_id} - {payment.notes}", payment.amount))
+
         ap_acct   = get_default_account(cur, '2000', 'Accounts Payable', 'Liability')
         cash_acct = get_default_account(cur, '1000', 'Cash in Hand', 'Asset')
         lines = [
-            {'account_id': ap_acct, 'debit': payment.amount},
+            {'account_id': ap_acct, 'debit': payment.amount, 'vendor_id': v_id},
             {'account_id': cash_acct, 'credit': payment.amount}
         ]
         post_journal_entry(cur, payment.date, f"PO #{payment.po_id} Supplier Payment", "POPayment", payment_id, lines)
@@ -1417,13 +1851,13 @@ def get_shift_report(date: str = None):
         target_date = date if date else datetime.now().strftime("%Y-%m-%d")
         like_date = f"{target_date}%"
         
-        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date::text LIKE %s AND status = 'Completed' AS today_sales AND payment_type = 'Cash'", (like_date,))
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date::text LIKE %s AND status = 'Completed' AND payment_type = 'Cash'", (like_date,))
         cash_sales = cur.fetchone()['val']
         
-        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date::text LIKE %s AND status = 'Completed' AS today_sales AND payment_type = 'Bank'", (like_date,))
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date::text LIKE %s AND status = 'Completed' AND payment_type = 'Bank'", (like_date,))
         bank_sales = cur.fetchone()['val']
 
-        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date::text LIKE %s AND status = 'Completed' AS today_sales AND payment_type = 'Credit'", (like_date,))
+        cur.execute("SELECT COALESCE(SUM(final_total), 0) as val FROM sales WHERE date::text LIKE %s AND status = 'Completed' AND payment_type = 'Credit'", (like_date,))
         credit_sales = cur.fetchone()['val']
         
         cur.execute("SELECT COALESCE(SUM(ABS(final_total)), 0) as val FROM sales WHERE date::text LIKE %s AND (status = 'Return' OR payment_type = 'Return')", (like_date,))
@@ -1849,7 +2283,9 @@ def get_expenses(from_date: str = None, to_date: str = None):
 
 
 @app.delete("/api/expenses/{expense_id}")
-def delete_expense(expense_id: int):
+def delete_expense(expense_id: int, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager or admin can delete expenses")
     conn = get_db(); cur = conn.cursor()
     try:
         cur.execute("DELETE FROM expenses WHERE id = %s;", (expense_id,))
@@ -1896,6 +2332,99 @@ def record_internal_transfer(data: dict):
         
         conn.commit()
         return {"status": "success"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+
+# ─────────────────────────────────────────────────────────────────
+# WAREHOUSES & MULTI-LOCATION STOCK
+# ─────────────────────────────────────────────────────────────────
+
+@app.get("/api/warehouses")
+def get_warehouses():
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT * FROM warehouses WHERE is_active = true ORDER BY id;")
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/warehouses")
+def add_warehouse(payload: WarehouseCreate, user_id: Optional[int] = None):
+    if not is_manager_or_admin(user_id):
+        raise HTTPException(status_code=403, detail="Only manager/admin can add warehouses")
+    conn = get_db(); cur = conn.cursor()
+    try:
+        cur.execute("INSERT INTO warehouses (name, address) VALUES (%s, %s) RETURNING id;",
+                   (payload.name, payload.address))
+        conn.commit()
+        return {"message": "Warehouse added"}
+    except Exception as e:
+        conn.rollback()
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.get("/api/inventory/stock-levels")
+def get_all_stock_levels(product_id: Optional[int] = None):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        query = """
+            SELECT sl.*, w.name as warehouse_name, i.name as product_name, i.sku
+            FROM stock_levels sl
+            JOIN warehouses w ON sl.warehouse_id = w.id
+            JOIN inventory i ON sl.product_id = i.id
+        """
+        params = []
+        if product_id:
+            query += " WHERE sl.product_id = %s"
+            params.append(product_id)
+        cur.execute(query, params)
+        return {"data": cur.fetchall()}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+    finally:
+        cur.close(); conn.close()
+
+@app.post("/api/inventory/transfer")
+def transfer_stock(payload: StockTransferPayload):
+    conn = get_db(); cur = conn.cursor()
+    try:
+        # 1. Validate 'From' Warehouse Stock
+        cur.execute("SELECT quantity FROM stock_levels WHERE warehouse_id = %s AND product_id = %s FOR UPDATE",
+                   (payload.from_warehouse_id, payload.product_id))
+        row = cur.fetchone()
+        if not row or row["quantity"] < payload.qty:
+            raise HTTPException(status_code=400, detail="Insufficient stock in source warehouse")
+
+        # 2. Deduct from 'From'
+        cur.execute("UPDATE stock_levels SET quantity = quantity - %s WHERE warehouse_id = %s AND product_id = %s",
+                   (payload.qty, payload.from_warehouse_id, payload.product_id))
+
+        # 3. Add to 'To'
+        cur.execute("""
+            INSERT INTO stock_levels (warehouse_id, product_id, quantity)
+            VALUES (%s, %s, %s)
+            ON CONFLICT (warehouse_id, product_id)
+            DO UPDATE SET quantity = stock_levels.quantity + EXCLUDED.quantity
+        """, (payload.to_warehouse_id, payload.product_id, payload.qty))
+
+        # 4. Log Transfer
+        cur.execute("""
+            INSERT INTO stock_transfers (from_warehouse_id, to_warehouse_id, product_id, qty, created_by)
+            VALUES (%s, %s, %s, %s, %s)
+        """, (payload.from_warehouse_id, payload.to_warehouse_id, payload.product_id, payload.qty, payload.created_by))
+
+        conn.commit()
+        return {"message": "Stock transferred successfully"}
+    except HTTPException:
+        conn.rollback()
+        raise
     except Exception as e:
         conn.rollback()
         raise HTTPException(status_code=500, detail=str(e))

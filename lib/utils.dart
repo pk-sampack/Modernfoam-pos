@@ -1,6 +1,5 @@
 // lib/utils.dart
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'dart:convert';
 import 'package:shared_preferences/shared_preferences.dart'; // REQUIRED FOR PERSISTENT LOGIN
@@ -10,7 +9,6 @@ import 'models.dart';
 const String kApiUrl      = 'https://pos.mirzadigital.co.uk';
 const Color  kGreen       = Color(0xFF2E7D32);
 const Color  kLight       = Color(0xFFF1F8E9);
-const String kManagerPass = 'manager123';
 
 class AppSession {
   static int    userId   = 0; // Default to 0 to track logged-out state
@@ -106,31 +104,21 @@ InputDecoration kField(String hint, {IconData? icon}) => InputDecoration(
 
 Future<bool> requireManagerAuth(BuildContext context) async {
   if (AppSession.isManager) return true;
-  final ctrl = TextEditingController();
-  final ok = await showDialog<bool>(
+  await showDialog<void>(
     context: context,
     builder: (_) => AlertDialog(
       title: const Row(children: [
         Icon(Icons.lock, color: kGreen), SizedBox(width: 8),
         Text('Manager Access'),
       ]),
-      content: TextField(
-        controller: ctrl,
-        obscureText: true,
-        inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-        decoration: kField('Manager PIN', icon: Icons.key),
-      ),
+      content: const Text('Please sign in with a manager or administrator account to continue.'),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Cancel')),
         ElevatedButton(
           style: ElevatedButton.styleFrom(backgroundColor: kGreen),
-          onPressed: () => Navigator.pop(context, true),
-          child: const Text('Confirm', style: TextStyle(color: Colors.white))),
+          onPressed: () => Navigator.pop(context),
+          child: const Text('OK', style: TextStyle(color: Colors.white))),
       ],
     ));
-  if (ok != true) return false;
-  if (ctrl.text == kManagerPass) return true;
-  if (context.mounted) showSnack(context, 'Wrong PIN.', color: Colors.red);
   return false;
 }
 
